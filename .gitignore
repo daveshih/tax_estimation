@@ -1,0 +1,4 @@
+scripts/holdings.csv
+.verify-tmp/
+me.local.js
+__pycache__/

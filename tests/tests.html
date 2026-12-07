@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>2026 Tax Forecast — Engine Tests</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 800px; margin: 2rem auto; padding: 0 1rem; }
+  #summary { font-size: 1.2rem; font-weight: bold; margin-bottom: 1rem; }
+  .pass { color: #0a7d2c; }
+  .fail { color: #c62828; }
+  li { margin-bottom: 0.25rem; font-family: monospace; font-size: 0.9rem; }
+</style>
+</head>
+<body>
+  <h1>2026 Tax Forecast — Engine Tests</h1>
+  <div id="summary">Running...</div>
+  <ul id="failures"></ul>
+
+  <script src="../rules/2026.js?v=20261207C"></script>
+  <script src="../federal.js?v=20261207C"></script>
+  <script src="../ca.js?v=20261207C"></script>
+  <script src="../roth.js?v=20261207C"></script>
+  <script src="../csv.js?v=20261207C"></script>
+  <script src="../transactions.js?v=20261207C"></script>
+  <script src="../dividends.js?v=20261207C"></script>
+  <script src="../adapters/adapter-fidelity.js?v=20261207C"></script>
+  <script src="../adapters/adapter-schwab.js?v=20261207C"></script>
+  <script src="../adapters/adapter-vanguard.js?v=20261207C"></script>
+  <script src="../adapters/adapter-dividend-schedule.js?v=20261207C"></script>
+  <script src="../adapters/adapter-download-history.js?v=20261207C"></script>
+  <script src="assert.js?v=20261207C"></script>
+  <script src="test-federal.js?v=20261207C"></script>
+  <script src="test-ca.js?v=20261207C"></script>
+  <script src="test-roth.js?v=20261207C"></script>
+  <script src="test-csv.js?v=20261207C"></script>
+  <script src="test-transactions.js?v=20261207C"></script>
+  <script src="test-dividends.js?v=20261207C"></script>
+  <script src="test-adapter-fidelity.js?v=20261207C"></script>
+  <script src="test-adapter-schwab.js?v=20261207C"></script>
+  <script src="test-adapter-vanguard.js?v=20261207C"></script>
+  <script src="test-adapter-dividend-schedule.js?v=20261207C"></script>
+  <script src="test-adapter-download-history.js?v=20261207C"></script>
+  <script>
+    var ok = Assert.report();
+    var summary = document.getElementById('summary');
+    summary.textContent = Assert.results.passed + ' passed, ' + Assert.results.failed + ' failed';
+    summary.className = ok ? 'pass' : 'fail';
+
+    var list = document.getElementById('failures');
+    Assert.results.failures.forEach(function (f) {
+      var li = document.createElement('li');
+      li.className = 'fail';
+      li.textContent = 'FAIL: ' + f;
+      list.appendChild(li);
+    });
+  </script>
+</body>
+</html>

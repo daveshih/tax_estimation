@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>2026 Tax Forecast</title>
+<style>
+  :root {
+    --border: #d8dce1;
+    --bg-soft: #f6f7f9;
+    --text-dim: #6b7280;
+    --accent: #2563eb;
+    --warn-bg: #fff7e6;
+    --warn-border: #f0b429;
+    --bad: #c62828;
+    --good: #0a7d2c;
+    --edited-bg: #eef1ff;
+    --edited-border: #6366f1;
+    font-size: 15px; /* one point down from the 16px browser default -- every rem-based size below shrinks with it */
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    max-width: 1200px;
+    margin: 4.5rem auto 2rem; /* top margin clears the fixed nav-toggle button and floating tax widget */
+    padding: 0 1rem 4rem;
+    color: #1a1a1a;
+  }
+  h1 { margin-bottom: 0.25rem; }
+  .subtitle { color: var(--text-dim); margin-top: 0; margin-bottom: 2rem; }
+  section {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 1.25rem 1.5rem;
+    margin-bottom: 1.5rem;
+    background: #fff;
+  }
+  section > h2 { margin-top: 0; font-size: 1.1rem; }
+  section > h3 { font-size: 1rem; margin-bottom: 0.5rem; }
+  .collapsible-heading { cursor: pointer; user-select: none; }
+  .collapse-arrow { display: inline-block; width: 0.9em; margin-right: 0.4em; font-size: 0.85em; color: var(--text-dim); }
+  .section-body.collapsed, .subsection-body.collapsed { display: none; }
+  .collapse-all-row { display: flex; gap: 0.5rem; margin-bottom: 1.5rem; }
+  .tax-year-row { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 1rem; }
+  .tax-year-row label { font-weight: 600; }
+  .tax-year-row select { padding: 0.3rem 0.5rem; }
+  .field-grid {
+    display: grid;
+    /* Column 1 is a hard-capped length, not max-content: an unwrapped
+       .field-note spanning both columns (see below) contributes its own
+       full, un-wrapped width to column 1's sizing too, and minmax(max-
+       content, Npx) does NOT cap it — when the content's max-content
+       exceeds Npx, minmax resolves to minmax(max-content, max-content)
+       per spec (the max floors up to the min), so the only way to stop
+       a long note from blowing the whole grid out sideways is a track
+       size with no max-content term at all. 340px clears every real
+       label's natural width (longest today is ~320px) with a little
+       room to spare. */
+    grid-template-columns: 340px minmax(140px, 220px);
+    gap: 0.6rem 1.25rem;
+    align-items: center;
+  }
+  .field { display: contents; }
+  .field label { font-size: 0.85rem; color: var(--text-dim); }
+  .field input, .field select {
+    width: 100%;
+    padding: 0.4rem 0.5rem;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-size: 0.95rem;
+  }
+  /* .field is `display: contents`, so a note div becomes a direct grid
+     item alongside the label/input of EVERY field in the grid — it must
+     span both columns itself or it misaligns every field after it. */
+  .field-note {
+    grid-column: 1 / -1;
+    /* Without this, a long note forces the max-content label column
+       (column 1, part of this item's span) to grow to the note's full
+       unwrapped width instead of wrapping — a classic CSS Grid
+       "blowout": a spanning item's intrinsic width can inflate a
+       max-content track unless min-width is reset off its auto default. */
+    min-width: 0;
+    font-size: 0.78em;
+    font-style: italic;
+    color: var(--text-dim);
+    line-height: 1.3;
+    margin: -0.15rem 0 0.1rem;
+  }
+  table { width: 100%; border-collapse: collapse; margin: 0.5rem 0; table-layout: fixed; }
+  th, td { text-align: left; padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--border); font-size: 0.9rem; overflow-wrap: break-word; }
+  th { color: var(--text-dim); font-weight: 600; }
+  /* table-layout: fixed keeps a wide select/long source line from ever
+     stretching its column (and the whole table) past the section's
+     border -- it wraps or clips within its own cell instead. A <select>
+     can't wrap its closed-state text, so cap the widest one (the quick
+     tax-treatment picker) so it clips rather than fighting fixed layout. */
+  select.quick-mapping-select { max-width: 100%; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .dividend-upcoming-list { margin: 0.15rem 0; padding-left: 1.1rem; font-size: 0.85rem; font-variant-numeric: tabular-nums; }
+  .dividend-upcoming-list li { padding: 0.05rem 0; }
+  /* A removed row/file, kept visible (not deleted from the DOM) so its data can be restored with Restore, including across a reload.
+     Dims the row's own background/plain text only -- its input/select fields are left at their normal font and box styling
+     (disabled already gives them the browser's own muted look) rather than piling our dimming on top of that. */
+  tr.removed-row, details.removed-row summary { color: var(--text-dim); background: var(--bg-soft); }
+  /* A sale with no reported cost basis -- counted at an assumed $0 in every total and chart
+     below (see transactions.js's recognizedLotGain), but visually lighter so it reads as an
+     assumption rather than a confirmed figure, same spirit as a chart's actual-vs-projected split. */
+  tr.cost-basis-missing { opacity: 0.6; }
+  tr.cost-basis-missing input, tr.cost-basis-missing select { opacity: 0.85; }
+  /* An editable field whose value no longer matches what was imported (see ui.js's markEditedField) --
+     a lighter-weight, per-field signal than the row's own Revert button, so a changed value is visible
+     without checking each field against it. Hovering shows the imported value via the input's title. */
+  .edited-field { background: var(--edited-bg) !important; border: 1px solid var(--edited-border) !important; }
+  .total-row td { font-weight: 700; border-top: 2px solid #333; border-bottom: none; }
+  .bar-row { display: flex; align-items: center; gap: 0.5rem; margin: 0.15rem 0; }
+  .bar-label { width: 160px; font-size: 0.8rem; color: var(--text-dim); flex-shrink: 0; }
+  .bar-track { flex: 1; background: var(--bg-soft); border-radius: 3px; height: 14px; overflow: hidden; }
+  .bar-fill { display: block; height: 100%; background: var(--accent); }
+  .bar-amount { width: 110px; text-align: right; font-size: 0.8rem; font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .import-row { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.5rem; flex-wrap: wrap; }
+  .import-row label { width: 220px; font-size: 0.9rem; }
+  .dropzone {
+    border: 2px dashed var(--border);
+    border-radius: 8px;
+    padding: 1.25rem;
+    text-align: center;
+    color: var(--text-dim);
+    font-size: 0.9rem;
+    margin-bottom: 0.75rem;
+    cursor: pointer;
+  }
+  .dropzone.dragover { border-color: var(--accent); color: var(--text); background: var(--bg-soft); }
+  .import-log { font-size: 0.85rem; margin-bottom: 0.5rem; }
+  .import-log div { padding: 0.1rem 0; }
+  .import-log .log-ok { color: var(--good); }
+  .import-log .log-bad { color: var(--bad); }
+  .imported-files-summary { list-style: none; margin: 0 0 0.5rem; padding: 0; font-size: 0.85rem; }
+  .imported-files-summary li { padding: 0.3rem 0; border-bottom: 1px solid var(--border); display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; }
+  .imported-files-summary li:last-child { border-bottom: none; }
+  .imported-files-summary li.removed-row { color: var(--text-dim); background: var(--bg-soft); }
+  .imported-files-summary .file-summary { flex: 1; min-width: 200px; }
+  button {
+    padding: 0.45rem 0.9rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-soft);
+    cursor: pointer;
+    font-size: 0.9rem;
+  }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.small { padding: 0.2rem 0.5rem; font-size: 0.8rem; }
+  .attention-item {
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    border-radius: 6px;
+    padding: 0.5rem 0.75rem;
+    margin-bottom: 0.5rem;
+    font-size: 0.9rem;
+  }
+  .attention-item .inline-fields { display: flex; gap: 0.5rem; margin-top: 0.4rem; align-items: center; }
+  .attention-item input, .attention-item select { padding: 0.25rem; border: 1px solid var(--border); border-radius: 4px; }
+  .empty-note { color: var(--text-dim); font-size: 0.85rem; font-style: italic; }
+  #transaction-detail details { border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.75rem; margin-bottom: 0.6rem; }
+  #transaction-detail summary { cursor: pointer; font-size: 0.95rem; padding: 0.15rem 0; }
+  #transaction-detail table { font-size: 0.85rem; margin-top: 0.5rem; }
+  #transaction-detail th.sortable-col { cursor: pointer; user-select: none; }
+  #transaction-detail th.sortable-col:hover { color: var(--text); }
+  #transaction-detail .sort-arrow { font-size: 0.75em; color: var(--text-dim); }
+  /* Column header dropdown (see buildSortFilterTable/openColumnMenuFor in
+     ui.js) -- appended to <body> directly (position: fixed, placed via
+     the triggering header's own getBoundingClientRect) rather than as a
+     descendant of the <th>, so it's never clipped by the table or the
+     collapsible <details> it lives in. */
+  .col-menu-dropdown {
+    position: fixed;
+    width: 220px;
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+    z-index: 500;
+    font-size: 0.85rem;
+    padding: 0.35rem 0;
+  }
+  .col-menu-sort-option { padding: 0.35rem 0.75rem; cursor: pointer; }
+  .col-menu-sort-option:hover { background: var(--bg-soft); }
+  .col-menu-divider { border-top: 1px solid var(--border); margin: 0.3rem 0; }
+  .col-menu-filter-text { padding: 0.35rem 0.75rem; }
+  .col-menu-filter-text input { width: 100%; box-sizing: border-box; font-size: 0.82rem; padding: 0.25rem 0.4rem; border: 1px solid var(--border); border-radius: 4px; }
+  .col-menu-value-list { max-height: 220px; overflow-y: auto; padding: 0.15rem 0; }
+  .col-menu-value-item { display: flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.75rem; }
+  .col-menu-value-item label { overflow-wrap: anywhere; cursor: pointer; }
+  .col-menu-select-all { font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 0.35rem; margin-bottom: 0.15rem; }
+  #dividend-chart-container svg { width: 100%; height: auto; max-width: 760px; display: block; }
+  .chart-legend { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.5rem; }
+  .chart-legend-item {
+    display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.8rem; color: var(--text-dim);
+    cursor: pointer; user-select: none; border: none; background: none; padding: 0; font-family: inherit;
+  }
+  .chart-legend-item.deselected { opacity: 0.35; }
+  .chart-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+  .chart-bar-segment { cursor: pointer; }
+  .pending-lot-detail .inline-fields { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+  .pending-lot-detail input { padding: 0.2rem; border: 1px solid var(--border); border-radius: 4px; font-size: 0.85rem; }
+  .pending-lot-error { background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 4px; padding: 0.3rem 0.5rem; font-size: 0.8rem; }
+  .chart-filters { margin-bottom: 0.6rem; }
+  .chart-filter-group { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-bottom: 0.3rem; }
+  .chart-filter-label { font-size: 0.8rem; color: var(--text-dim); font-weight: bold; }
+  .chart-filter-item { display: inline-flex; align-items: center; gap: 0.25rem; font-size: 0.8rem; }
+  .bar-fill-add { background: var(--good); }
+  .bar-fill-subtract { background: var(--bad); }
+  .bar-fill-result { background: var(--accent); }
+  .source-pointer { cursor: help; text-decoration: underline dotted; color: var(--text-dim); font-size: 0.85em; }
+  .calc-explain { display: block; font-size: 0.78em; font-style: italic; font-weight: normal; color: var(--text-dim); margin-top: 0.2rem; line-height: 1.3; }
+  .form-ref { display: inline-block; font-size: 0.72em; font-weight: normal; font-style: normal; color: #4b5563; background: #f3f4f6; border-radius: 3px; padding: 0.05rem 0.4rem; margin-left: 0.5rem; vertical-align: middle; }
+  p.calc-explain-block { font-style: italic; font-size: 0.85em; margin-top: -0.25rem; }
+  .rules-list { padding-left: 1.25rem; }
+  .rules-list li { margin-bottom: 0.4rem; line-height: 1.4; }
+  .rules-list strong { color: #1a1a1a; }
+  .rule-value { color: var(--text-dim); }
+  .modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.4); display: flex; align-items: center; justify-content: center; z-index: 1000; }
+  .modal-box { background: #fff; border-radius: 6px; padding: 1.25rem 1.5rem; width: 360px; max-width: 90vw; box-shadow: 0 4px 24px rgba(0,0,0,0.2); }
+  .modal-box h3 { margin-top: 0; }
+  .modal-box .field-grid { grid-template-columns: 1fr; gap: 0.5rem; }
+  .modal-box .field label { display: flex; justify-content: space-between; align-items: center; }
+  .modal-box .field input { width: 90px; }
+  .modal-total { margin-top: 0.75rem; font-size: 0.85rem; color: var(--text-dim); }
+  .modal-total.over-100 { color: var(--bad); font-weight: 600; }
+  .modal-actions { margin-top: 1rem; display: flex; justify-content: flex-end; gap: 0.5rem; }
+  .flow-narrative p { margin: 0.5rem 0; line-height: 1.5; }
+  .status-ok { color: var(--good); font-weight: 600; }
+  .status-bad { color: var(--bad); font-weight: 600; }
+  .muted { color: var(--text-dim); font-size: 0.85rem; }
+  .symbol-map-controls { margin-top: 0.5rem; }
+  .save-indicator { font-size: 0.8rem; color: var(--text-dim); float: right; }
+  .cli-block {
+    background: #1a1a1a;
+    color: #e5e7eb;
+    border-radius: 6px;
+    padding: 0.75rem 1rem;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 0.85rem;
+    overflow-x: auto;
+    margin: 0.5rem 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  code { font-family: ui-monospace, "SF Mono", Menlo, monospace; background: var(--bg-soft); padding: 0.1rem 0.3rem; border-radius: 3px; }
+
+  /* ---- Side nav: slides over the page, never shifts it (position:
+     fixed takes it out of document flow entirely) ---- */
+  .nav-toggle-btn {
+    position: fixed; top: 1rem; left: 1rem; z-index: 60;
+    width: 2.75rem; height: 2.75rem; border-radius: 8px;
+    border: 1px solid var(--border); background: #fff;
+    font-size: 1.2rem; cursor: pointer; box-shadow: 0 1px 4px rgba(0,0,0,0.15);
+  }
+  .nav-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.25); z-index: 55;
+    opacity: 0; pointer-events: none; transition: opacity 0.2s ease;
+  }
+  .nav-backdrop.visible { opacity: 1; pointer-events: auto; }
+  .side-nav {
+    position: fixed; top: 0; left: 0; bottom: 0; width: 280px; max-width: 80vw;
+    background: #fff; border-right: 1px solid var(--border);
+    box-shadow: 2px 0 12px rgba(0,0,0,0.2); z-index: 56;
+    transform: translateX(-100%); transition: transform 0.25s ease;
+    overflow-y: auto; padding: 1.25rem 0;
+  }
+  .side-nav.open { transform: translateX(0); }
+  .side-nav h2 { font-size: 0.95rem; margin: 0 0 0.5rem 1.25rem; }
+  .side-nav ul { list-style: none; margin: 0; padding: 0; }
+  .side-nav li a {
+    display: block; padding: 0.5rem 1.25rem; color: #1a1a1a;
+    text-decoration: none; font-size: 0.9rem; border-left: 3px solid transparent;
+  }
+  .side-nav li a:hover { background: var(--bg-soft); border-left-color: var(--accent); }
+
+  /* ---- Floating Fed/CA tax estimate widget ---- */
+  .floating-tax-summary {
+    position: fixed; top: 1rem; right: 1rem; z-index: 50;
+    background: #fff; border: 1px solid var(--border); border-radius: 8px;
+    box-shadow: 0 1px 6px rgba(0,0,0,0.2); width: 210px; font-size: 0.9rem;
+  }
+  .floating-tax-summary .ft-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0.6rem 0.9rem; cursor: pointer; user-select: none; font-weight: 600;
+  }
+  .floating-tax-summary .ft-arrow { color: var(--text-dim); font-size: 0.85em; }
+  .floating-tax-summary .ft-body { padding: 0 0.9rem 0.75rem; }
+  .floating-tax-summary.collapsed .ft-body { display: none; }
+  .floating-tax-summary .ft-row { display: flex; justify-content: space-between; padding: 0.2rem 0; }
+  .floating-tax-summary .ft-row .ft-label { color: var(--text-dim); }
+  .floating-tax-summary .ft-row .ft-amount { font-variant-numeric: tabular-nums; font-weight: 600; }
+</style>
+</head>
+<body>
+
+  <button type="button" id="btn-toggle-nav" class="nav-toggle-btn" aria-label="Toggle section navigation" aria-expanded="false">&#9776;</button>
+  <div id="nav-backdrop" class="nav-backdrop"></div>
+  <nav id="side-nav" class="side-nav" aria-hidden="true">
+    <h2>Jump to Section</h2>
+    <ul>
+      <li><a href="#section-backup">Backup &amp; Restore</a></li>
+      <li><a href="#section-profile">Filing Profile</a></li>
+      <li><a href="#section-import">Import Brokerage Exports</a></li>
+      <li><a href="#section-dividend-projections">Dividend Projections</a></li>
+      <li><a href="#section-symbol-map">Symbol Map</a></li>
+      <li><a href="#section-needs-attention">Needs Your Attention</a></li>
+      <li><a href="#section-transaction-detail">Transaction Detail</a></li>
+      <li><a href="#section-dividend-chart">Dividends &amp; Interest by Month</a></li>
+      <li><a href="#section-capital-gains-chart">Capital Gains &amp; Losses by Month</a></li>
+      <li><a href="#section-income">Income</a></li>
+      <li><a href="#section-rental">Rental Property</a></li>
+      <li><a href="#section-deductions">Itemized Deduction Inputs</a></li>
+      <li><a href="#section-results">Results</a></li>
+      <li><a href="#section-roth">Roth Conversion Scenario</a></li>
+      <li><a href="#section-estimated-payments">Estimated Tax Payments</a></li>
+      <li><a href="#section-rules-config">Rules &amp; Config Applied</a></li>
+    </ul>
+  </nav>
+
+  <div id="floating-tax-summary" class="floating-tax-summary">
+    <div class="ft-header" id="ft-header" role="button" tabindex="0" aria-expanded="true">
+      <span>Estimated Tax</span>
+      <span class="ft-arrow" id="ft-arrow" aria-hidden="true">&#9662;</span>
+    </div>
+    <div class="ft-body" id="ft-body">
+      <div class="ft-row"><span class="ft-label">Federal</span><span class="ft-amount" id="ft-fed-total">$0</span></div>
+      <div class="ft-row"><span class="ft-label">California</span><span class="ft-amount" id="ft-ca-total">$0</span></div>
+    </div>
+  </div>
+
+  <h1>2026 Tax Forecast</h1>
+  <p class="subtitle">Everything here runs locally in this browser tab — nothing is uploaded anywhere. <span class="save-indicator" id="save-indicator"></span></p>
+
+  <div class="tax-year-row">
+    <label for="tax-year-select">Tax year</label>
+    <select id="tax-year-select">
+      <option value="2026" selected>2026</option>
+    </select>
+    <span class="muted">Only 2026 rules exist right now -- see rules/2026.js's own comment for how a future year gets added.</span>
+  </div>
+
+  <div class="collapse-all-row">
+    <button class="small" id="btn-collapse-all">Collapse All</button>
+    <button class="small" id="btn-expand-all">Expand All</button>
+  </div>
+
+  <section id="section-backup">
+    <h2>Backup &amp; Restore</h2>
+    <p class="muted">Nothing here is saved anywhere but this browser's local storage, which a cleared cache or a different machine won't have. Export a state file any time you want a portable backup, and import it (here or on another machine) to restore every field, the Symbol Map, and all imported transaction data exactly as it was.</p>
+    <div class="import-row">
+      <button class="small" id="btn-export-state">Export State (.json)</button>
+      <button class="small" id="btn-import-state-trigger">Import State (.json)</button>
+      <input type="file" id="file-import-state" accept=".json" style="display:none">
+      <span id="backup-status" class="muted"></span>
+    </div>
+  </section>
+
+  <section id="section-profile">
+    <h2>Filing Profile</h2>
+    <div class="field-grid">
+      <div class="field">
+        <label for="filingStatus">Filing status</label>
+        <select id="filingStatus">
+          <option value="single" selected>Single</option>
+          <option value="mfj">Married filing jointly</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="dependents">Dependents (CA exemption credit)</label>
+        <input id="dependents" type="number" value="0" min="0" step="1">
+      </div>
+    </div>
+  </section>
+
+  <section id="section-import">
+    <h2>Import Brokerage Exports</h2>
+    <p class="muted">Drop in any number of CSV exports from Fidelity, Schwab, Vanguard, or Morgan Stanley/E*TRADE — each file's header row is checked against the known formats to figure out which one it is automatically, so there's no need to match files to specific buttons. (The dividend-schedule CSV from <code>scripts/fetch_dividend_schedule.py</code> has its own upload box in Dividend Projections below, under Dividend Yield &amp; Schedule.) Each file adds to the running totals below. Every file is hashed, so dropping in an exact duplicate is caught and skipped automatically — but a file re-exported with the same name and different content (e.g. a corrected export) is treated as a new file, not a duplicate, so it's still added; remove the old one in Transaction Detail below if it should be replaced rather than combined.</p>
+
+    <div class="dropzone" id="import-dropzone">Drop CSV files here, or click to choose files</div>
+    <input type="file" id="file-batch" accept=".csv,text/csv,text/plain,text/comma-separated-values" multiple style="display:none">
+
+    <div id="import-log" class="import-log"></div>
+    <div id="imported-files-list"></div>
+    <div id="duplicate-trades-panel"></div>
+
+    <div class="import-row">
+      <button class="small" id="btn-clear-imports">Clear All Imported Data</button>
+      <span id="import-status" class="muted"></span>
+    </div>
+  </section>
+
+  <section id="section-dividend-projections">
+    <h2>Dividend Projections</h2>
+    <div class="field" style="max-width:260px;">
+      <label for="dividend-projection-start-date">Dividend Projection Start Date</label>
+      <input type="date" id="dividend-projection-start-date">
+      <p class="muted" style="margin-top:0.25rem;">The Dividend Yield &amp; Schedule and Projected Dividend Income sections below only count a distribution dated on or after this date — defaults to today. If scripts/fetch_dividend_schedule.py ran a few days ago and you've since imported newer brokerage activity, move this forward to the day after your last imported dividend to avoid counting a distribution both as actual (imported) and projected. Move it <em>backward</em> instead to preview a distribution that's already happened in real life but hasn't been imported yet — the schedule CSV covers the whole tax year, so an earlier start date reveals those "(already happened)" entries as a rough stand-in for the real transaction.</p>
+    </div>
+    <div id="dividend-start-date-warnings"></div>
+
+    <h3>Holdings</h3>
+    <p class="muted">Enter your biggest holdings — symbol plus either exact shares or a rough dollar value (value gets converted to approximate shares using that symbol's current price). This app can't fetch live dividend data itself (most financial-data APIs block direct browser requests), so generate the input file here, run the one command below in your terminal once, then drop its output CSV into the upload box below, under Dividend Yield &amp; Schedule. That file decides each symbol's projected per-share amount and whether it lands before year-end without ever knowing your share count; multiplying it by the shares/value you type below happens right here, and updates immediately as you edit them. You only need to re-run the command to refresh the underlying dividend history (e.g. next quarter), not every time a holding changes.</p>
+    <table id="holdings-table">
+      <thead>
+        <tr><th>Symbol</th><th class="num">Shares</th><th class="num">Approx. Value ($)</th><th></th></tr>
+      </thead>
+      <tbody id="holdings-body"></tbody>
+    </table>
+    <div class="symbol-map-controls">
+      <button class="small" id="btn-add-holding-row">Add Holding</button>
+      <button class="small" id="btn-auto-import-dividend-symbols">Auto-Import Dividend Symbols</button>
+      <span id="auto-import-holdings-status" class="muted"></span>
+    </div>
+    <div class="import-row" style="margin-top:0.75rem;">
+      <button class="primary" id="btn-generate-holdings-csv">Generate holdings.csv + Command</button>
+      <span id="holdings-status" class="muted"></span>
+    </div>
+    <div id="holdings-cli-output"></div>
+
+    <h3>Dividend Yield &amp; Schedule <span class="muted">(read-only — every symbol in the imported CSV, not just ones held above; never feeds the tax totals)</span></h3>
+    <p class="muted">Drop in the dividend-schedule CSV produced by the command above — detected automatically, the same way a brokerage export is.</p>
+    <div class="dropzone" id="dividend-schedule-dropzone">Drop the dividend-schedule CSV here, or click to choose a file</div>
+    <input type="file" id="dividend-schedule-file-batch" accept=".csv,text/csv,text/plain,text/comma-separated-values" multiple style="display:none">
+
+    <div id="dividend-schedule-import-log" class="import-log"></div>
+    <div id="dividend-schedule-files-list"></div>
+
+    <div class="import-row">
+      <button class="small" id="btn-reload-all-dividend-schedule-files">Reload All Files</button>
+      <button class="small" id="btn-remove-all-dividend-schedule-files">Remove All Files</button>
+      <button class="small" id="btn-clear-dividend-schedule">Clear All Dividend Schedule Data</button>
+      <span id="dividend-schedule-import-status" class="muted"></span>
+    </div>
+    <div id="dividend-schedule-view"><p class="empty-note">No dividend-schedule CSV imported yet — see the command above.</p></div>
+
+    <h3>Projected Dividend Income <span class="muted">(feeds the Dividends total below — one row per distribution on/after the Dividend Projection Start Date, for each held symbol)</span></h3>
+    <div id="projected-dividend-income-view"></div>
+  </section>
+
+  <section id="section-symbol-map">
+    <h2>Symbol Map</h2>
+    <p class="muted">For each fund symbol that pays dividends or interest, the percentage of its distribution that is: qualified, a US gov't obligation (Treasury — fed-taxable, CA-exempt if the fund clears the 50% threshold), CA-exempt municipal, out-of-state municipal (fed-exempt, CA-taxable), or a private activity bond (AMT preference). The rest is treated as non-qualified ordinary. A symbol not listed here defaults to 100% non-qualified ordinary — the conservative default.</p>
+    <table id="symbol-map-table">
+      <thead>
+        <tr><th>Symbol</th><th class="num">Qualified %</th><th class="num">US Gov't Obl. %</th><th class="num">CA Muni %</th><th class="num">Out-of-State Muni %</th><th class="num">PAB %</th><th></th></tr>
+      </thead>
+      <tbody id="symbol-map-body"></tbody>
+    </table>
+    <div class="symbol-map-controls">
+      <button class="small" id="btn-add-symbol-row">Add Symbol</button>
+    </div>
+  </section>
+
+  <section id="section-needs-attention">
+    <h2>Needs Your Attention</h2>
+    <h3>Symbols Needing a Map Entry</h3>
+    <p class="muted">Also resolvable inline, per-row, in Transaction Detail below — "Add to Symbol Map" here just opens the full percentage-split editor instead of the quick one-category picker.</p>
+    <div id="needs-mapping-list"><p class="empty-note">None yet.</p></div>
+    <h3>Tax Summary Cross-Checks <span class="muted">(comparison only — never added to your totals)</span></h3>
+    <div id="tax-summary-crosscheck-list"><p class="empty-note">None yet.</p></div>
+    <h3>Warnings</h3>
+    <div id="warnings-list"><p class="empty-note">None yet.</p></div>
+  </section>
+
+  <section id="section-transaction-detail">
+    <h2>Transaction Detail</h2>
+    <p class="muted">Every imported sale, dividend, interest payment, and Treasury redemption, grouped by type — Sales / Dividends / Interest / Treasury Redemptions / Other — with every imported file's rows of that type together in one table, a sortable/filterable Brokerage column identifying which. Anything still needing a value — an unmapped symbol, a missing cost basis, an unmatched Treasury redemption — has its resolve control right in its row. Click a section to collapse it. Reload/Remove a specific file in the Import Brokerage Exports list above.</p>
+    <button class="small" id="btn-reload-all-files">Reload All Files</button>
+    <button class="small" id="btn-remove-all-files">Remove All Files</button>
+    <div id="transaction-detail"><p class="empty-note">No imports applied yet.</p></div>
+  </section>
+
+  <section id="section-dividend-chart">
+    <h2>Dividends &amp; Interest by Month</h2>
+    <p class="muted">Actual payments stacked solid by source symbol; dividends projected from the imported schedule (scripts/fetch_dividend_schedule.py) stack on top in a translucent version of the same color. Click a symbol in the legend, or a bar segment itself, to add/remove it from the chart (clicking the first one narrows to just it; click more to build up a selection; click all the way back off to show everything again).</p>
+    <div id="dividend-chart-container"><p class="empty-note">No dividend/interest imports applied yet.</p></div>
+    <div id="dividend-chart-filters"></div>
+    <h3>Income Values That Matter for Taxes</h3>
+    <p class="muted">Always totals every import, regardless of the chart filter above — this is the real cross-check against the tax engine's totals, not a view of the chart.</p>
+    <div id="dividend-chart-summary"></div>
+  </section>
+
+  <section id="section-capital-gains-chart">
+    <h2>Capital Gains &amp; Losses by Month</h2>
+    <p class="muted">Realized sale lots by month sold, source symbol, and gain/(loss) — gains stacked above the zero line, losses below, matching the real totals below exactly (same lots, same math). Excludes any lot currently flagged as a cross-file duplicate above. A sale with no reported cost basis (from any brokerage) still counts here — and in the real totals — as a $0-basis gain, shown translucent and lighter until you add a cost basis (a Vanguard sale missing its lot detail entirely also defaults to short-term) in Transaction Detail. Click a symbol in the legend, or a bar segment itself, to add/remove it from the chart (clicking the first one narrows to just it; click more to build up a selection; click all the way back off to show everything again).</p>
+    <div id="capital-gains-chart-container"><p class="empty-note">No sale/closed-lot imports applied yet.</p></div>
+    <div id="capital-gains-chart-filters"></div>
+    <h3>Capital Gains Values That Matter for Taxes</h3>
+    <p class="muted">Always totals every import, regardless of the chart filter above — this is the real cross-check against the tax engine's totals, not a view of the chart.</p>
+    <div id="capital-gains-chart-summary"></div>
+  </section>
+
+  <section id="section-income">
+    <h2>Income</h2>
+    <div class="field-grid">
+      <div class="field"><label for="wages">Wages (W-2)</label><input id="wages" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="otherOrdinaryIncome">Other ordinary income</label><input id="otherOrdinaryIncome" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="rothConversionAmount">Roth conversion amount</label><input id="rothConversionAmount" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="qualifiedDividends">Qualified dividends</label><input id="qualifiedDividends" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="nonQualifiedDividends">Non-qualified dividends</label><input id="nonQualifiedDividends" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="taxableInterest">Taxable interest (federal)</label><input id="taxableInterest" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="capitalGainDistributions">Capital gain distributions</label><input id="capitalGainDistributions" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="caTaxableOutOfStateMuniAndPAB">CA-taxable out-of-state muni + PAB interest</label><input id="caTaxableOutOfStateMuniAndPAB" type="text" inputmode="decimal" class="money-input" value="0"></div>
+    </div>
+    <h3 style="margin-top:1rem;">Capital Gains (current-year realized)</h3>
+    <div class="field-grid">
+      <div class="field"><label for="shortTermCapitalGainLoss">Short-term gain/(loss) this year</label><input id="shortTermCapitalGainLoss" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="longTermCapitalGainLoss">Long-term gain/(loss) this year</label><input id="longTermCapitalGainLoss" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="stLossCarryover">Short-term loss carryover (from last year)</label><input id="stLossCarryover" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="ltLossCarryover">Long-term loss carryover (from last year)</label><input id="ltLossCarryover" type="text" inputmode="decimal" class="money-input" value="0"></div>
+    </div>
+  </section>
+
+  <section id="section-rental">
+    <h2>Rental Property</h2>
+    <div class="field-grid">
+      <div class="field"><label for="rentalGrossIncome">Gross rental income</label><input id="rentalGrossIncome" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="rentalMortgageInterest">Mortgage interest (rental)</label><input id="rentalMortgageInterest" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="rentalInsurance">Insurance</label><input id="rentalInsurance" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="rentalHoa">HOA dues</label><input id="rentalHoa" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="rentalPropertyTax">Property tax (rental)</label><input id="rentalPropertyTax" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="rentalRepairs">Repairs &amp; maintenance</label><input id="rentalRepairs" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="rentalPropertyManagement">Property management fees</label><input id="rentalPropertyManagement" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field"><label for="rentalDepreciation">Depreciation</label><input id="rentalDepreciation" type="text" inputmode="decimal" class="money-input" value="0"><div class="field-note" id="rental-depreciation-note"></div></div>
+    </div>
+    <p>Net rental income: <strong id="rentalNetDisplay">$0</strong></p>
+    <div id="rental-flow"></div>
+  </section>
+
+  <section id="section-deductions">
+    <h2>Itemized Deduction Inputs</h2>
+    <p class="muted">Used automatically only when larger than the standard deduction.</p>
+    <div class="field-grid">
+      <div class="field">
+        <label for="mortgageInterest">Primary home mortgage interest</label><input id="mortgageInterest" type="text" inputmode="decimal" class="money-input" value="0">
+        <div class="field-note">Interest on acquisition debt only (not a HELOC/cash-out balance spent on anything other than buying, building, or improving the home). No $750k combined-loan cap is modeled here — if your primary + second home loan balances together exceed it, enter the already-limited interest amount.</div>
+      </div>
+      <div class="field">
+        <label for="mortgageInterestSecondHome">Second home mortgage interest</label><input id="mortgageInterestSecondHome" type="text" inputmode="decimal" class="money-input" value="0">
+        <div class="field-note">Same acquisition-debt rule as above — deductible, combined with the primary home, up to the same $750k loan cap this app doesn't model.</div>
+      </div>
+      <div class="field">
+        <label for="propertyTax">Primary home property tax</label><input id="propertyTax" type="text" inputmode="decimal" class="money-input" value="0">
+        <div class="field-note">Only the portion based on the home's assessed value counts — exclude flat per-parcel fees, special assessments, or Mello-Roos charges that fund specific local services/bonds rather than general government.</div>
+      </div>
+      <div class="field">
+        <label for="propertyTaxSecondHome">Second home property tax</label><input id="propertyTaxSecondHome" type="text" inputmode="decimal" class="money-input" value="0">
+        <div class="field-note">Same assessed-value-only rule as above.</div>
+      </div>
+      <div class="field">
+        <label for="charitableContributions">Charitable contributions</label><input id="charitableContributions" type="text" inputmode="decimal" class="money-input" value="0">
+        <div class="field-note">Cash and non-cash donations to qualified charities. Deductible federally and by CA (which generally conforms); AGI-based limits on how much can be deducted in one year aren't modeled — enter your full contribution.</div>
+      </div>
+      <div class="field">
+        <label for="stateIncomeTaxPaid">CA state income tax paid</label><input id="stateIncomeTaxPaid" type="text" inputmode="decimal" class="money-input" value="0">
+        <div class="field-note">Federal SALT deduction uses whichever of this and the sales tax estimate below is larger, never both — see "How This Adds Up" in Results for the actual number used.</div>
+      </div>
+      <div class="field"><label for="salesTaxDeduction">Estimated sales tax deduction</label><input id="salesTaxDeduction" type="text" inputmode="decimal" class="money-input" value="0"></div>
+    </div>
+  </section>
+
+  <section id="section-results">
+    <h2>Results</h2>
+    <div class="import-row">
+      <button class="small" id="btn-export-report">Download Full Report (.html)</button>
+      <span class="muted">A self-contained, printable snapshot of these numbers plus the rules/config that produced them — safe to keep since this app saves nothing else.</span>
+    </div>
+    <div id="results-summary"></div>
+    <h3 style="margin-top:1.5rem;">How This Adds Up</h3>
+    <p class="muted">A plain-English walk from your income and deductions to the tax totals above, step by step.</p>
+    <div id="tax-flow-narrative" class="flow-narrative"></div>
+    <div id="tax-flow-chart"></div>
+    <h3 style="margin-top:1.5rem;">Federal Bracket Breakdown</h3>
+    <div id="federal-waterfall"></div>
+    <h3 style="margin-top:1.5rem;">California Bracket Breakdown</h3>
+    <div id="ca-waterfall"></div>
+  </section>
+
+  <section id="section-roth">
+    <h2>Roth Conversion Scenario</h2>
+    <p class="muted">Based on the Roth conversion amount entered in the Income section above.</p>
+    <div id="roth-analysis"></div>
+  </section>
+
+  <section id="section-estimated-payments">
+    <h2>Estimated Tax Payments</h2>
+    <h3>Federal</h3>
+    <table id="fed-estimated-table">
+      <thead><tr><th>Quarter</th><th>Due date</th><th class="num">Schedule %</th><th>Date paid</th><th class="num">Amount paid</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <h3>California</h3>
+    <table id="ca-estimated-table">
+      <thead><tr><th>Quarter</th><th>Due date</th><th class="num">Schedule %</th><th>Date paid</th><th class="num">Amount paid</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div id="estimated-payments-summary" style="margin-top: 1rem;"></div>
+  </section>
+
+  <section id="section-rules-config">
+    <h2>Rules &amp; Config Applied</h2>
+    <p class="muted">Every rate, threshold, and default used above, read directly out of <code>rules/2026.js</code> — the single source of truth every calculated value traces back to — plus <code>me.local.js</code> for anything personal (like a rental's depreciation default), if that file is present. Values you've typed over a default (like Depreciation above) stay yours; this list always shows what the app would use if you hadn't.</p>
+    <div id="rules-config"></div>
+  </section>
+
+  <script src="rules/2026.js?v=20261207C"></script>
+  <script src="me.local.js?v=20261207C"></script>
+  <script src="federal.js?v=20261207C"></script>
+  <script src="ca.js?v=20261207C"></script>
+  <script src="roth.js?v=20261207C"></script>
+  <script src="csv.js?v=20261207C"></script>
+  <script src="transactions.js?v=20261207C"></script>
+  <script src="dividends.js?v=20261207C"></script>
+  <script src="adapters/adapter-fidelity.js?v=20261207C"></script>
+  <script src="adapters/adapter-schwab.js?v=20261207C"></script>
+  <script src="adapters/adapter-vanguard.js?v=20261207C"></script>
+  <script src="adapters/adapter-dividend-schedule.js?v=20261207C"></script>
+  <script src="adapters/adapter-download-history.js?v=20261207C"></script>
+  <script src="ui.js?v=20261207C"></script>
+</body>
+</html>
