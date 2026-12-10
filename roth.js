@@ -62,15 +62,22 @@
     return null;
   }
 
-  // How much MORE Roth conversion (ordinary income) could be added before
-  // crossing each threshold, holding everything else in federalInput fixed.
-  // Computed against the $0-conversion baseline so the amount reported is
-  // "headroom before this conversion", not headroom from wherever the
-  // current conversionAmount already landed.
-  function computeConversionHeadroom(federalInput) {
-    var filingStatus = federalInput.filingStatus;
-    var baseline = FederalTax.computeFederalTax(withZeroConversion(federalInput));
+  // The bracket a given taxable income is currently sitting in (its rate
+  // and ceiling), not the next one up -- "room left in the current
+  // bracket" needs to know which bracket that is.
+  function findCurrentBracket(taxableIncome, brackets) {
+    for (var i = 0; i < brackets.length; i++) {
+      if (taxableIncome < brackets[i].upTo) return brackets[i];
+    }
+    return brackets[brackets.length - 1];
+  }
 
+  // How much MORE Roth conversion (ordinary income) could be added before
+  // crossing each threshold, starting from a given already-computed
+  // FederalTax result (baseline) and holding everything else fixed. Used
+  // by computeConversionHeadroom below with the $0-conversion baseline --
+  // "headroom before this conversion."
+  function computeHeadroomFromBaseline(filingStatus, baseline) {
     var ordinaryBrackets = TaxConfig.federal.ordinaryBrackets[filingStatus];
     var nextOrdinaryCeiling = findNextCeiling(baseline.ordinaryTaxableIncome, ordinaryBrackets);
     var roomToNextOrdinaryBracket = nextOrdinaryCeiling === null
@@ -99,9 +106,60 @@
     };
   }
 
+  // Computed against the $0-conversion baseline so the amount reported is
+  // "headroom before this conversion", not headroom from wherever the
+  // current conversionAmount already landed.
+  function computeConversionHeadroom(federalInput) {
+    var baseline = FederalTax.computeFederalTax(withZeroConversion(federalInput));
+    return computeHeadroomFromBaseline(federalInput.filingStatus, baseline);
+  }
+
+  // How much MORE could still be converted in EACH of the three brackets
+  // that actually matter (federal ordinary, CA, federal LTCG/qualified
+  // dividends) before crossing to the next one -- measured from the
+  // scenario as entered (conversion amount included), not the $0
+  // baseline, so this reads as "room left on top of what's already in
+  // the Roth conversion amount field" (the user, 2026-12-09, replacing
+  // the broader-but-less-targeted computeConversionHeadroomAfterConversion
+  // this used to be).
+  function computeConversionRoomInCurrentBrackets(federalInput, caInput) {
+    var filingStatus = federalInput.filingStatus;
+    var fedResult = FederalTax.computeFederalTax(federalInput);
+    var caResult = CaliforniaTax.computeCaliforniaTax(caInput);
+
+    var federalBracket = findCurrentBracket(fedResult.ordinaryTaxableIncome, TaxConfig.federal.ordinaryBrackets[filingStatus]);
+    var roomInFederalBracket = federalBracket.upTo === Infinity ? Infinity : federalBracket.upTo - fedResult.ordinaryTaxableIncome;
+
+    var caBracket = findCurrentBracket(caResult.caTaxableIncome, TaxConfig.ca.brackets[filingStatus]);
+    var roomInCaBracket = caBracket.upTo === Infinity ? Infinity : caBracket.upTo - caResult.caTaxableIncome;
+
+    // LTCG/qualified dividends stack on top of ordinary taxable income --
+    // same stacking bracketBreakdown (ui.js) and computeHeadroomFromBaseline
+    // above both already account for.
+    var ltcgStackTop = fedResult.ordinaryTaxableIncome + fedResult.ltcgTaxableIncome;
+    var ltcgBracket = findCurrentBracket(ltcgStackTop, TaxConfig.federal.ltcgBrackets[filingStatus]);
+    var roomInLtcgBracket = ltcgBracket.upTo === Infinity ? Infinity : ltcgBracket.upTo - ltcgStackTop;
+
+    return {
+      federalOrdinaryTaxableIncome: fedResult.ordinaryTaxableIncome,
+      federalBracketRate: federalBracket.rate,
+      federalBracketCeiling: federalBracket.upTo,
+      roomInFederalBracket: roomInFederalBracket,
+      caTaxableIncome: caResult.caTaxableIncome,
+      caBracketRate: caBracket.rate,
+      caBracketCeiling: caBracket.upTo,
+      roomInCaBracket: roomInCaBracket,
+      ltcgStackTop: ltcgStackTop,
+      ltcgBracketRate: ltcgBracket.rate,
+      ltcgBracketCeiling: ltcgBracket.upTo,
+      roomInLtcgBracket: roomInLtcgBracket
+    };
+  }
+
   var RothConversion = {
     computeConversionComparison: computeConversionComparison,
-    computeConversionHeadroom: computeConversionHeadroom
+    computeConversionHeadroom: computeConversionHeadroom,
+    computeConversionRoomInCurrentBrackets: computeConversionRoomInCurrentBrackets
   };
 
   if (typeof module !== 'undefined' && module.exports) {

@@ -82,6 +82,25 @@ vti_occurred_entries = vti_row["upcoming"][:len(vti_occurred_dates)]
 check([e["date"] for e in vti_occurred_entries], vti_occurred_dates,
       "VTI: upcoming's already-occurred entries are every 2026 distribution from the trailing history, in order")
 check(all(e["occurred"] for e in vti_occurred_entries), True, "VTI: every already-occurred entry is tagged occurred=True")
+check(all(e["payDateEstimated"] for e in vti_occurred_entries), True,
+      "VTI: no issuer-direct pay_date on these synthetic events (no confirmed/scheduled either), so every "
+      "payDate is a guess -- payDateEstimated=True on each, not silently presented as a confirmed fact")
+
+# --- An event with its own real pay_date (as Vanguard/iShares/Invesco's
+#     issuer-direct history now provides -- see dividend_sources.py)
+#     should be reported as NOT estimated. ---
+real_pay_date_events = [
+    {"date": d("2026-03-27"), "amount": 0.998, "pay_date": d("2026-03-30")},
+    {"date": d("2026-06-26"), "amount": 1.044, "pay_date": d("2026-06-29")},
+    {"date": d("2026-09-28"), "amount": 0.956, "pay_date": d("2026-10-01")},
+]
+real_pay_date_row = fds.project_symbol("REALPAYDATE", real_pay_date_events, None, YEAR_END)
+real_pay_date_occurred = [e for e in real_pay_date_row["upcoming"] if e["occurred"]]
+check(len(real_pay_date_occurred) > 0, True, "REALPAYDATE: has at least one occurred entry to check")
+check(all(not e["payDateEstimated"] for e in real_pay_date_occurred), True,
+      "REALPAYDATE: an event with its own real pay_date is reported as NOT estimated")
+check([e["payDate"] for e in real_pay_date_occurred], [e["pay_date"] for e in real_pay_date_events],
+      "REALPAYDATE: the real pay_date is passed through as payDate, unchanged")
 
 if vti_row["status"] == "included":
     check(len(vti_row["upcoming"]) > len(vti_occurred_dates), True,
@@ -222,7 +241,19 @@ spy_events = [
     ev("2026-06-18", 1.85), ev("2026-09-18", 1.88),
 ]
 spy_spillover_confirmed = {"ex_date": d("2026-12-18"), "pay_date": d("2027-01-29"), "amount": 1.90, "source_label": "Nasdaq"}
-spy_row = fds.project_symbol("SPY", spy_events, spy_spillover_confirmed, YEAR_END)
+# SPY's own real 2026 SPDR calendar (pulled live 2026-12-08): a
+# consistent ~41-43 day ex-to-pay lag every quarter. Used below to
+# confirm prior_year_spillover_ex_date can derive the SAME kind of
+# long lag for the PRIOR year's Q4 distribution, which Yahoo's trailing
+# history alone never reports a real pay date for (see
+# estimate_historical_pay_date's docstring).
+spy_scheduled = [
+    {"ex_date": d("2026-03-19"), "pay_date": d("2026-04-29"), "source_label": "SPDR"},
+    {"ex_date": d("2026-06-18"), "pay_date": d("2026-07-30"), "source_label": "SPDR"},
+    {"ex_date": d("2026-09-18"), "pay_date": d("2026-10-29"), "source_label": "SPDR"},
+    {"ex_date": d("2026-12-18"), "pay_date": d("2027-01-29"), "source_label": "SPDR"},
+]
+spy_row = fds.project_symbol("SPY", spy_events, spy_spillover_confirmed, YEAR_END, scheduled=spy_scheduled)
 check(spy_row["status"], "included",
       "SPY: Q4 ex-date with a January pay date still counts toward this tax year (spillover rule), not excluded as next-year")
 check(spy_row["pay_date"], d("2027-01-29"), "SPY: the real (post-year-end) pay date is still reported as-is")
@@ -236,6 +267,67 @@ check(spy_row["upcoming"][-1]["occurred"], False, "SPY: spillover occurrence is 
 spy_too_late_confirmed = {"ex_date": d("2026-12-18"), "pay_date": d("2027-02-10"), "amount": 1.90, "source_label": "Nasdaq"}
 spy_too_late_row = fds.project_symbol("SPY", spy_events, spy_too_late_confirmed, YEAR_END)
 check(spy_too_late_row["status"], "next-year", "SPY: a Q4 ex-date with a pay date past January is NOT a spillover case -- correctly excluded")
+
+# --- prior_year_spillover_ex_date: the mirror case, looking backward --
+# does trailing history show a distribution ex-dated in the PRIOR tax
+# year's Q4 whose pay date -- real when an issuer-direct source or
+# Nasdaq's historical_pay_dates has it, else estimated from this
+# symbol's own official-calendar lag, else the generic short-lag
+# fallback (see estimate_historical_pay_date) -- actually landed in
+# January of year_end.year, meaning an imported brokerage transaction
+# dated then would be that prior year's income, not this one's. A Q4
+# ex-date alone is NOT enough on its own -- that was the bug (the user,
+# 2026-12-08: "when I switch the dividend chart to ex-date... there are
+# no entries at all in January"): nearly every symbol has SOME Q4
+# distribution, so flagging every one wrongly excluded ordinary January
+# payments (ABBV-style quick-turnaround stocks) right alongside the
+# genuine long-lag UIT spillover cases (SPY/DIA/MDY) this exists for. ---
+check(spy_row["prior_year_spillover_ex_date"], d("2025-12-18"),
+      "SPY: its own calendar-derived ~42-day lag, applied to the Dec-2025 ex-date, lands in January -- genuinely flagged")
+check(spy_row["prior_year_spillover_estimated"], True,
+      "SPY: the spillover above rests on a calendar-derived ESTIMATE, not a real pay-date fact -- the webapp "
+      "must flag it as such rather than a confirmed exclusion")
+check(vti_row["prior_year_spillover_ex_date"], None,
+      "VTI: no real/estimated pay-date support for a spillover here -- the generic short-lag fallback keeps an "
+      "ordinary quick-turnaround fund's Dec-2025 ex-date from being wrongly flagged (this was the bug: it used to "
+      "be flagged just because SOME Q4 ex-date existed)")
+
+# --- A genuine spillover backed by a REAL historical pay-date fact
+# (Nasdaq's historical_pay_dates, for a Nasdaq-listed stock), not an
+# estimate -- prior_year_spillover_estimated should be False here. ---
+real_spillover_confirmed = {"historical_pay_dates": {d("2025-12-18"): d("2026-01-15")}}
+real_spillover_events = [ev("2025-10-01", 1.0), ev("2025-12-18", 1.0), ev("2026-03-15", 1.0)]
+real_spillover_row = fds.project_symbol("REALSPILL", real_spillover_events, real_spillover_confirmed, YEAR_END)
+check(real_spillover_row["prior_year_spillover_ex_date"], d("2025-12-18"),
+      "REALSPILL: a real historical pay-date fact confirms this Dec-2025 ex-date genuinely spilled into January")
+check(real_spillover_row["prior_year_spillover_estimated"], False,
+      "REALSPILL: backed by a real fact (Nasdaq's historical_pay_dates), not an estimate")
+
+# --- The exact ABBV-style false positive the bug caused: an ordinary
+# quarterly stock whose Q4 ex-date is comfortably mid-quarter, nowhere
+# close to spilling into January, with no confirmed/scheduled data at
+# all (most holdings). Must NOT be flagged. ---
+abbv_style_events = [ev("2025-10-15", 1.0), ev("2026-01-14", 1.0)]
+abbv_style_row = fds.project_symbol("ABBVSTYLE", abbv_style_events, None, YEAR_END)
+check(abbv_style_row["prior_year_spillover_ex_date"], None,
+      "An ordinary stock's Oct-2025 ex-date (short lag assumed) is NOT a prior-year spillover candidate")
+
+boundary_events = [ev("2025-09-30", 1.0), ev("2026-03-15", 1.0)]
+boundary_row = fds.project_symbol("BOUNDARY", boundary_events, None, YEAR_END)
+check(boundary_row["prior_year_spillover_ex_date"], None,
+      "An ex-date of 2025-09-30 (one day before Q4) is NOT counted as a prior-year spillover candidate")
+
+boundary_in_events = [ev("2025-10-01", 1.0), ev("2026-03-15", 1.0)]
+boundary_in_row = fds.project_symbol("BOUNDARYIN", boundary_in_events, None, YEAR_END)
+check(boundary_in_row["prior_year_spillover_ex_date"], None,
+      "An ex-date of 2025-10-01 (the first day of Q4), with no real/estimated pay-date support, is NOT flagged -- "
+      "a short generic lag from the first week of October lands nowhere near January")
+
+boundary_two_events = [ev("2025-10-15", 1.0), ev("2025-12-30", 1.0), ev("2026-03-15", 1.0)]
+boundary_two_row = fds.project_symbol("BOUNDARYTWO", boundary_two_events, None, YEAR_END)
+check(boundary_two_row["prior_year_spillover_ex_date"], d("2025-12-30"),
+      "Two Q4-2025 ex-dates on record: the LATEST one (2025-12-30) is the candidate, and even the generic "
+      "short-lag fallback pushes it past Dec 31 into January -- genuinely flagged, unlike the earlier one")
 
 # --- Monthly fund with a *recent* last distribution (relative to whatever
 #     "today" actually is when this test runs, not a hardcoded date). ---
@@ -305,6 +397,36 @@ check(fds.add_business_days(d("2026-12-03"), 2), d("2026-12-07"),
 check(fds.add_business_days(d("2026-12-01"), 2), d("2026-12-03"),
       "add_business_days: within a work week, no weekend to skip")
 
+# --- estimate_historical_pay_date: the three fallback tiers, each
+#     checked in isolation so a failure here points straight at which
+#     tier broke rather than needing project_symbol's full pipeline to
+#     diagnose it. ---
+nasdaq_confirmed_with_history = {
+    "ex_date": d("2027-02-05"), "pay_date": d("2027-02-09"), "amount": 0.28, "source_label": "Nasdaq",
+    "historical_pay_dates": {d("2025-11-10"): d("2025-11-13")},
+}
+check(fds.estimate_historical_pay_date(d("2025-11-10"), nasdaq_confirmed_with_history, None), (d("2025-11-13"), False),
+      "estimate_historical_pay_date: tier 1 -- Nasdaq's own historical record for this exact ex-date wins, "
+      "and is_estimate=False since it's a real fact")
+check(fds.estimate_historical_pay_date(d("2025-10-01"), nasdaq_confirmed_with_history, None),
+      (fds.add_business_days(d("2025-10-01"), fds.PAY_DATE_LAG_BUSINESS_DAYS), True),
+      "estimate_historical_pay_date: an ex-date NOT in Nasdaq's historical_pay_dates map falls through tier 1 "
+      "to the generic estimate (is_estimate=True)")
+
+spdr_style_scheduled = [
+    {"ex_date": d("2026-03-19"), "pay_date": d("2026-04-29"), "source_label": "SPDR"},
+    {"ex_date": d("2026-06-18"), "pay_date": d("2026-07-30"), "source_label": "SPDR"},
+    {"ex_date": d("2026-09-18"), "pay_date": d("2026-10-29"), "source_label": "SPDR"},
+    {"ex_date": d("2026-12-18"), "pay_date": d("2027-01-29"), "source_label": "SPDR"},
+]
+check(fds.estimate_historical_pay_date(d("2025-12-18"), None, spdr_style_scheduled), (d("2026-01-29"), True),
+      "estimate_historical_pay_date: tier 2 -- this fund's own observed calendar lag (median ~42 days here), "
+      "applied to a historical ex-date with no direct source of its own (is_estimate=True)")
+check(fds.estimate_historical_pay_date(d("2025-10-15"), None, None),
+      (fds.add_business_days(d("2025-10-15"), fds.PAY_DATE_LAG_BUSINESS_DAYS), True),
+      "estimate_historical_pay_date: tier 3 -- no confirmed/scheduled data at all falls back to the generic "
+      "short lag (is_estimate=True)")
+
 # --- Too little history to trust a cadence ---
 sparse_row = fds.project_symbol("NEWFUND", [ev("2026-11-01", 1.0)], None, YEAR_END)
 check(sparse_row["status"], "unprojectable", "Single data point: correctly refuses to project rather than guess")
@@ -318,6 +440,7 @@ empty_row = fds.project_symbol("NODIVCO", [], None, YEAR_END)
 check(empty_row["status"], "unprojectable", "No history: correctly refuses to project")
 check("distributions_per_year" not in empty_row, True, "No history: no frequency/yield to report")
 check(empty_row["upcoming"], [], "No history: upcoming list is present but empty")
+check(empty_row["prior_year_spillover_ex_date"], None, "No history: nothing to report for prior_year_spillover_ex_date either")
 
 
 # --- read_symbols: only the Symbol column matters, Shares/Value ignored ---
@@ -400,6 +523,34 @@ check(ishares_history_events, [{"date": d("2026-11-03"), "amount": 0.318}, {"dat
       "fetch_ishares_history: parses every row in the table, ascending (oldest first)")
 check(ishares_history_price, 80.51, "fetch_ishares_history: closing price parsed too")
 
+# --- Same page, but with a payableDate column too (as the real TLT page
+#     has) -- each event should carry its own real pay_date. ---
+html_with_payable_date = (
+    "<html>...&quot;name&quot;:&quot;exDate&quot;,&quot;formattedValue&quot;:"
+    "[&quot;Dec 01, 2026&quot;,&quot;Nov 03, 2026&quot;]..."
+    "&quot;name&quot;:&quot;incomeAmount&quot;,&quot;formattedValue&quot;:"
+    "[&quot;0.325283&quot;,&quot;0.318&quot;]..."
+    "&quot;name&quot;:&quot;payableDate&quot;,&quot;formattedValue&quot;:"
+    "[&quot;Dec 04, 2026&quot;,&quot;Nov 05, 2026&quot;]..."
+    "&quot;closingPrice&quot;:{&quot;formattedValue&quot;:&quot;80.51&quot;,&quot;name&quot;:&quot;closingPrice&quot;}"
+    "...</html>"
+)
+dividend_sources._opener.open = lambda req, timeout=None: _FakeIsharesResponse(html_with_payable_date)
+ishares_payable_events, _ = dividend_sources.fetch_ishares_history("TESTFUND")
+check(ishares_payable_events, [
+    {"date": d("2026-11-03"), "amount": 0.318, "pay_date": d("2026-11-05")},
+    {"date": d("2026-12-01"), "amount": 0.325283, "pay_date": d("2026-12-04")},
+], "fetch_ishares_history: a payableDate column is read into each event's real pay_date")
+
+# --- payableDate missing or mismatched-length: optional, so the events
+#     (and their required date/amount) still come through, just without
+#     a pay_date -- same as the original good_html fixture above, which
+#     has no payableDate at all. ---
+dividend_sources._opener.open = lambda req, timeout=None: _FakeIsharesResponse(good_html)
+ishares_no_payable_events, _ = dividend_sources.fetch_ishares_history("TESTFUND")
+check(all("pay_date" not in e for e in ishares_no_payable_events), True,
+      "fetch_ishares_history: no payableDate column -- events still parse, just without pay_date")
+
 missing_field_html = "<html>...&quot;name&quot;:&quot;exDate&quot;,&quot;formattedValue&quot;:[&quot;Dec 01, 2026&quot;]...</html>"
 dividend_sources._opener.open = lambda req, timeout=None: _FakeIsharesResponse(missing_field_html)
 check(dividend_sources.fetch_ishares_history("TESTFUND"), None,
@@ -457,6 +608,25 @@ check(invesco_history_events, [{"date": d("2026-11-03"), "amount": 0.318}, {"dat
 check(invesco_history_price, 80.51, "fetch_invesco_history: price parsed from the separate prices endpoint")
 
 
+def _fake_invesco_fetch_json_with_pay_date(url, label=None):
+    if "distribution" in url:
+        return {"distributions": [
+            {"exDate": "2026-12-01", "payDate": "2026-12-08", "distributionAmountPerUnit": 0.325283},
+            {"exDate": "2026-11-03", "payDate": "2026-11-10", "distributionAmountPerUnit": 0.318},
+            {"exDate": "2026-10-01", "distributionAmountPerUnit": 0.300},  # no payDate on this row
+        ]}
+    return {"closingPrice": 80.51}
+
+
+dividend_sources.fetch_json = _fake_invesco_fetch_json_with_pay_date
+invesco_payable_events, _ = dividend_sources.fetch_invesco_history("TESTFUND")
+check(invesco_payable_events, [
+    {"date": d("2026-10-01"), "amount": 0.300},
+    {"date": d("2026-11-03"), "amount": 0.318, "pay_date": d("2026-11-10")},
+    {"date": d("2026-12-01"), "amount": 0.325283, "pay_date": d("2026-12-08")},
+], "fetch_invesco_history: a row's own payDate is read into pay_date; a row missing it still parses without one")
+
+
 def _boom_invesco_distribution(url, label=None):
     if "distribution" in url:
         raise RuntimeError("503")
@@ -510,9 +680,22 @@ good_vanguard_profile = {
 }
 dividend_sources._opener.open = lambda req, timeout=None: _FakeIsharesResponse(_fake_vanguard_html(good_vanguard_profile))
 vanguard_events, vanguard_price = dividend_sources.fetch_vanguard_history("VTI")
-check(vanguard_events, [{"date": d("2026-06-26"), "amount": 1.9622}, {"date": d("2026-09-28"), "amount": 1.8226}],
-      "fetch_vanguard_history: parses every row, ascending (oldest first)")
+check(vanguard_events, [
+    {"date": d("2026-06-26"), "amount": 1.9622, "pay_date": d("2026-06-30")},
+    {"date": d("2026-09-28"), "amount": 1.8226, "pay_date": d("2026-09-30")},
+], "fetch_vanguard_history: parses every row (ascending, oldest first), including its real pay_date")
 check(vanguard_price, 359.90, "fetch_vanguard_history: prefers marketPrice (ETF) when present")
+
+vanguard_profile_missing_payable = {
+    "overview": {"marketPrice": "$359.90", "navPrice": "$360.06"},
+    "distributions": {"incomeCapitalGains": [
+        {"recordDate": "09/28/2026", "share": "$1.8226000000", "type": "Dividend"},  # no payableDate
+    ]},
+}
+dividend_sources._opener.open = lambda req, timeout=None: _FakeIsharesResponse(_fake_vanguard_html(vanguard_profile_missing_payable))
+vanguard_no_payable_events, _ = dividend_sources.fetch_vanguard_history("VTI")
+check(vanguard_no_payable_events, [{"date": d("2026-09-28"), "amount": 1.8226}],
+      "fetch_vanguard_history: a row missing payableDate still parses, just without pay_date")
 
 mutual_fund_profile = {
     "overview": {"marketPrice": None, "navPrice": "$11.21"},
@@ -613,6 +796,59 @@ check(ishares_duplicated_calendar["TLT"], [
     {"ex_date": d("2026-12-01"), "pay_date": d("2026-12-04")},
     {"ex_date": d("2026-12-29"), "pay_date": d("2026-12-31")},
 ], "_parse_ishares_calendar: a table duplicated in the extracted text contributes each real date once, not once per copy")
+
+
+# --- fetch_nasdaq_confirmed: covers both the "next dividend" fields and
+#     the (independent) historical_pay_dates map built from the same
+#     rows table -- either can be present without the other. ---
+def _fake_nasdaq_fetch_json_full(url, label=None):
+    return {"data": {
+        "exDividendDate": "11/12/2026", "dividendPaymentDate": "11/16/2026",
+        "dividends": {"rows": [
+            {"exOrEffDate": "11/12/2026", "amount": "$0.27", "paymentDate": "11/16/2026"},
+            {"exOrEffDate": "08/10/2026", "amount": "$0.27", "paymentDate": "08/13/2026"},
+            {"exOrEffDate": "11/10/2025", "amount": "$0.26", "paymentDate": "11/13/2025"},
+        ]},
+    }}
+
+
+dividend_sources.fetch_json = _fake_nasdaq_fetch_json_full
+nasdaq_full = dividend_sources.fetch_nasdaq_confirmed("AAPL")
+check(nasdaq_full["ex_date"], d("2026-11-12"), "fetch_nasdaq_confirmed: next dividend's ex_date")
+check(nasdaq_full["pay_date"], d("2026-11-16"), "fetch_nasdaq_confirmed: next dividend's pay_date")
+check(nasdaq_full["amount"], 0.27, "fetch_nasdaq_confirmed: next dividend's amount, matched off the rows table")
+check(nasdaq_full["historical_pay_dates"], {
+    d("2026-11-12"): d("2026-11-16"), d("2026-08-10"): d("2026-08-13"), d("2025-11-10"): d("2025-11-13"),
+}, "fetch_nasdaq_confirmed: every historical row's own real pay date, independent of the next-dividend fields")
+
+
+def _fake_nasdaq_fetch_json_history_only(url, label=None):
+    # Top-level next-dividend fields are N/A, but the rows table still
+    # has real history -- a caller after historical_pay_dates shouldn't
+    # be denied it just because the "next dividend" portion is missing.
+    return {"data": {
+        "exDividendDate": "N/A", "dividendPaymentDate": "N/A",
+        "dividends": {"rows": [{"exOrEffDate": "11/10/2025", "amount": "$0.26", "paymentDate": "11/13/2025"}]},
+    }}
+
+
+dividend_sources.fetch_json = _fake_nasdaq_fetch_json_history_only
+nasdaq_history_only = dividend_sources.fetch_nasdaq_confirmed("AAPL")
+check("ex_date" not in nasdaq_history_only, True,
+      "fetch_nasdaq_confirmed: no next-dividend fields when they're N/A")
+check(nasdaq_history_only["historical_pay_dates"], {d("2025-11-10"): d("2025-11-13")},
+      "fetch_nasdaq_confirmed: historical_pay_dates is still returned even without a confirmed next dividend")
+
+
+def _fake_nasdaq_not_available(url, label=None):
+    return {"data": {"exDividendDate": "N/A", "dividendPaymentDate": "N/A", "dividends": {"rows": None}},
+            "message": "Dividend History for Non-Nasdaq symbols is not available"}
+
+
+dividend_sources.fetch_json = _fake_nasdaq_not_available
+check(dividend_sources.fetch_nasdaq_confirmed("SPY"), None,
+      "fetch_nasdaq_confirmed: a non-Nasdaq-listed symbol (e.g. SPY) returns None entirely")
+dividend_sources.fetch_json = real_fetch_json
 
 
 # --- fetch_official_calendar: builds its combined cache from

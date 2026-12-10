@@ -48,23 +48,40 @@
       // never collected those) until it's re-run.
       var upcomingStr = (record['DistributionsThisYear'] || record['UpcomingDistributions'] || '').trim();
 
-      // "date:amount:occurred;date:amount:occurred;..." -- EVERY
-      // distribution for the whole tax year, not just from today forward:
-      // occurred=true ones are real history (already happened in real
-      // life, however recently), occurred=false ones are this cadence's
-      // projection of what's still to come. This is the authoritative
-      // list for both the Dividend Yield & Schedule table AND the tax
-      // totals -- dividends.js's projectHoldings sums every entry here
-      // (falling back to the single ex/pay-date fields below only when
-      // this list is empty), filtered by the app's own Dividend
-      // Projection Start Date field -- moving that date earlier in the
-      // year reveals an occurred=true entry as a rough stand-in preview
-      // for a real transaction not yet imported. The trailing ":occurred"
-      // segment is optional (older exports/fixtures without it parse as
-      // occurred=false, i.e. "projected", same as before this flag existed).
+      // "date:amount:occurred[:exDate:payDate:payDateEstimated]" -- EVERY
+      // distribution for the whole tax year, not just from today
+      // forward: occurred=true ones are real history (already happened
+      // in real life, however recently), occurred=false ones are this
+      // cadence's projection of what's still to come. This is the
+      // authoritative list for both the Dividend Yield & Schedule table
+      // AND the tax totals -- dividends.js's projectHoldings sums every
+      // entry here (falling back to the single ex/pay-date fields below
+      // only when this list is empty), filtered by the app's own
+      // Dividend Projection Start Date field -- moving that date earlier
+      // in the year reveals an occurred=true entry as a rough stand-in
+      // preview for a real transaction not yet imported. `date` itself
+      // keeps meaning exactly what it always has (ex-date when occurred,
+      // pay-date when projected -- see dividends.js's projectHoldings,
+      // which only ever reads `date`); the trailing exDate/payDate
+      // fields (added 2026-12-08) are purely a display-only extra -- the
+      // OTHER date, when it's actually known and differs from `date` --
+      // so ui.js can show both (the user, 2026-12-08: "we only list Pay
+      // Date, which can be confusing"). payDateEstimated (added
+      // 2026-12-08) is "1" when payDate is a best guess rather than a
+      // real issuer/Nasdaq fact (see fetch_dividend_schedule.py's
+      // estimate_historical_pay_date) -- ui.js shows it as such rather
+      // than a confirmed date (the user, 2026-12-08: "ensure that dates/
+      // dividends that are estimated/extrapolated are flagged as noted
+      // as such in the UI"). The trailing ":occurred" segment, and every
+      // field after it, are optional -- an older 3-field export on disk
+      // still parses exactly as it always has.
       var upcoming = upcomingStr === '' ? [] : upcomingStr.split(';').map(function (pair) {
         var parts = pair.split(':');
-        return { date: parts[0], amount: Csv.parseMoney(parts[1]), occurred: parts[2] === '1' };
+        var entry = { date: parts[0], amount: Csv.parseMoney(parts[1]), occurred: parts[2] === '1' };
+        if (parts[3]) entry.exDate = parts[3];
+        if (parts[4]) entry.payDate = parts[4];
+        if (parts[4] && parts[5]) entry.payDateEstimated = parts[5] === '1';
+        return entry;
       });
 
       // Every column is parsed unconditionally (blank -> null), rather than
@@ -84,7 +101,20 @@
         amountPerShare: amountStr === '' ? null : Csv.parseMoney(amountStr),
         annualizedYield: yieldStr === '' ? null : Csv.parseMoney(yieldStr),
         confidence: (record['Confidence'] || '').trim() || null,
-        upcoming: upcoming
+        upcoming: upcoming,
+        // The prior tax year's own Q4 ex-date, when trailing history has
+        // one (blank otherwise) -- see fetch_dividend_schedule.py's
+        // project_symbol docstring on prior_year_spillover_ex_date.
+        // ui.js matches this against an imported brokerage transaction's
+        // January pay date to tell a real distribution that's actually
+        // the PRIOR year's spillover income apart from this year's own.
+        priorYearSpilloverExDate: (record['PriorYearSpilloverExDate'] || '').trim() || null,
+        // Whether the exclusion above rests on a real pay-date fact or
+        // an estimate (calendar-derived lag, or the generic short-lag
+        // guess -- see estimate_historical_pay_date) -- only meaningful
+        // when priorYearSpilloverExDate itself is set. ui.js flags an
+        // estimated exclusion rather than presenting it as confirmed.
+        priorYearSpilloverEstimated: (record['PriorYearSpilloverEstimated'] || '').trim() === '1'
       };
     });
 

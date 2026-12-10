@@ -15,7 +15,7 @@
     --good: #0a7d2c;
     --edited-bg: #eef1ff;
     --edited-border: #6366f1;
-    font-size: 15px; /* one point down from the 16px browser default -- every rem-based size below shrinks with it */
+    font-size: 14px; /* two points down from the 16px browser default -- every rem-based size below shrinks with it */
   }
   * { box-sizing: border-box; }
   body {
@@ -91,9 +91,17 @@
   /* table-layout: fixed keeps a wide select/long source line from ever
      stretching its column (and the whole table) past the section's
      border -- it wraps or clips within its own cell instead. A <select>
-     can't wrap its closed-state text, so cap the widest one (the quick
-     tax-treatment picker) so it clips rather than fighting fixed layout. */
-  select.quick-mapping-select { max-width: 100%; }
+     or <input> can't wrap its closed-state text/value, so every one of
+     them is capped at its own cell's width, clipping rather than
+     fighting fixed layout. */
+  td input, td select, th input, th select { max-width: 100%; }
+  /* Money inputs (Proceeds/Cost Basis/Amount/Face Value) fill whatever
+     width their column has, rather than a fixed pixel guess -- those
+     columns are deliberately left without their own explicit width (see
+     SALES_COLUMNS et al. in ui.js) so they're the ones that grow as the
+     fixed-length columns around them (dates, Symbol, Term, Source) claim
+     only the narrow width they actually need -- the user, 2026-12-08. */
+  td .money-input { width: 100%; }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   .dividend-upcoming-list { margin: 0.15rem 0; padding-left: 1.1rem; font-size: 0.85rem; font-variant-numeric: tabular-nums; }
   .dividend-upcoming-list li { padding: 0.05rem 0; }
@@ -102,10 +110,18 @@
      (disabled already gives them the browser's own muted look) rather than piling our dimming on top of that. */
   tr.removed-row, details.removed-row summary { color: var(--text-dim); background: var(--bg-soft); }
   /* A sale with no reported cost basis -- counted at an assumed $0 in every total and chart
-     below (see transactions.js's recognizedLotGain), but visually lighter so it reads as an
-     assumption rather than a confirmed figure, same spirit as a chart's actual-vs-projected split. */
-  tr.cost-basis-missing { opacity: 0.6; }
-  tr.cost-basis-missing input, tr.cost-basis-missing select { opacity: 0.85; }
+     below (see transactions.js's recognizedLotGain) until filled in. Highlights just the Cost
+     Basis field itself, not the whole row -- the row otherwise looks and behaves like any other
+     editable transaction row. (Used to dim the whole row via tr.cost-basis-missing/opacity, which
+     the user, 2026-12-07, found indistinguishable from the genuinely non-editable removed-row
+     treatment: "the same gray treatment given to removed rows, except that values can be edited".) */
+  .needs-input-field { background: var(--warn-bg) !important; border: 1px solid var(--warn-border) !important; }
+  /* A real distribution dated in January that's actually the PRIOR tax year's spillover
+     income (IRC Β§852(b)(7)) -- see transactions.js's flagPriorYearSpilloverDividends.
+     Still a normal, editable row (unlike removed-row above), just flagged so it's obvious
+     at a glance why it's missing from this year's totals. */
+  tr.spillover-excluded { background: var(--warn-bg); }
+  .spillover-note { cursor: help; text-decoration: underline dotted; color: #92650a; font-size: 0.85em; }
   /* An editable field whose value no longer matches what was imported (see ui.js's markEditedField) --
      a lighter-weight, per-field signal than the row's own Revert button, so a changed value is visible
      without checking each field against it. Hovering shows the imported value via the input's title. */
@@ -209,7 +225,14 @@
   .bar-fill-add { background: var(--good); }
   .bar-fill-subtract { background: var(--bad); }
   .bar-fill-result { background: var(--accent); }
-  .source-pointer { cursor: help; text-decoration: underline dotted; color: var(--text-dim); font-size: 0.85em; }
+  .source-link { cursor: pointer; text-decoration: underline dotted; color: var(--text-dim); font-size: 0.85em; }
+  .modal-box.source-modal-box { width: 1200px; max-width: 96vw; max-height: 85vh; padding: 0; display: flex; flex-direction: column; }
+  .source-modal-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.75rem 1rem; border-bottom: 1px solid var(--border); }
+  .source-modal-header h3 { margin: 0; font-size: 0.95rem; font-family: monospace; overflow-wrap: anywhere; }
+  .source-modal-body { overflow: auto; font-family: monospace; font-size: 0.8rem; line-height: 1.5; padding: 0.5rem 0; }
+  .source-line { display: flex; padding: 0 1rem; white-space: pre-wrap; word-break: break-all; }
+  .source-line-num { flex: 0 0 3.5em; text-align: right; margin-right: 0.75rem; padding-right: 0.5rem; color: var(--text-dim); border-right: 1px solid var(--border); user-select: none; }
+  .source-line-highlight { background: #fff3b0; }
   .calc-explain { display: block; font-size: 0.78em; font-style: italic; font-weight: normal; color: var(--text-dim); margin-top: 0.2rem; line-height: 1.3; }
   .form-ref { display: inline-block; font-size: 0.72em; font-weight: normal; font-style: normal; color: #4b5563; background: #f3f4f6; border-radius: 3px; padding: 0.05rem 0.4rem; margin-left: 0.5rem; vertical-align: middle; }
   p.calc-explain-block { font-style: italic; font-size: 0.85em; margin-top: -0.25rem; }
@@ -227,6 +250,8 @@
   .modal-total.over-100 { color: var(--bad); font-weight: 600; }
   .modal-actions { margin-top: 1rem; display: flex; justify-content: flex-end; gap: 0.5rem; }
   .flow-narrative p { margin: 0.5rem 0; line-height: 1.5; }
+  .walk-chart-block { margin-bottom: 1.5rem; }
+  .walk-chart-block h5 { margin-bottom: 0.3rem; }
   .status-ok { color: var(--good); font-weight: 600; }
   .status-bad { color: var(--bad); font-weight: 600; }
   .muted { color: var(--text-dim); font-size: 0.85rem; }
@@ -508,8 +533,14 @@
     <div class="field-grid">
       <div class="field"><label for="shortTermCapitalGainLoss">Short-term gain/(loss) this year</label><input id="shortTermCapitalGainLoss" type="text" inputmode="decimal" class="money-input" value="0"></div>
       <div class="field"><label for="longTermCapitalGainLoss">Long-term gain/(loss) this year</label><input id="longTermCapitalGainLoss" type="text" inputmode="decimal" class="money-input" value="0"></div>
-      <div class="field"><label for="stLossCarryover">Short-term loss carryover (from last year)</label><input id="stLossCarryover" type="text" inputmode="decimal" class="money-input" value="0"></div>
-      <div class="field"><label for="ltLossCarryover">Long-term loss carryover (from last year)</label><input id="ltLossCarryover" type="text" inputmode="decimal" class="money-input" value="0"></div>
+      <div class="field">
+        <label for="stLossCarryover">Short-term loss carryover (from last year)</label><input id="stLossCarryover" type="text" inputmode="decimal" class="money-input" value="0">
+        <div class="field-note">Not a numbered line on Schedule D itself — it's the "short-term capital loss carryover to 2026" figure from the Capital Loss Carryover Worksheet in the 2025 Schedule D instructions (most tax software prints this worksheet alongside your return).</div>
+      </div>
+      <div class="field">
+        <label for="ltLossCarryover">Long-term loss carryover (from last year)</label><input id="ltLossCarryover" type="text" inputmode="decimal" class="money-input" value="0">
+        <div class="field-note">Same worksheet as above, the "long-term capital loss carryover to 2026" line.</div>
+      </div>
     </div>
   </section>
 
@@ -554,8 +585,20 @@
         <div class="field-note">Cash and non-cash donations to qualified charities. Deductible federally and by CA (which generally conforms); AGI-based limits on how much can be deducted in one year aren't modeled — enter your full contribution.</div>
       </div>
       <div class="field">
-        <label for="stateIncomeTaxPaid">CA state income tax paid</label><input id="stateIncomeTaxPaid" type="text" inputmode="decimal" class="money-input" value="0">
-        <div class="field-note">Federal SALT deduction uses whichever of this and the sales tax estimate below is larger, never both — see "How This Adds Up" in Results for the actual number used.</div>
+        <label for="stateIncomeTaxPaid">CA state income tax withheld / other direct payments</label><input id="stateIncomeTaxPaid" type="text" inputmode="decimal" class="money-input" value="0">
+        <div class="field-note">CA income tax paid in cash during 2026 that isn't captured by the other three fields below — mainly withholding (Box 17 projected for the year) and any other direct payment not entered as a quarterly estimate. Include CA SDI/VPDI withheld here too — it's a mandatory state fund contribution, not income tax, but Schedule A instructions specifically allow deducting it as state income tax paid (a commonly-missed add for W-2 earners); it's usually on your pay stub, and summarized on your 2025 W-2 in Box 14 as "CASDI" or similar. For a baseline, your 2025 Form 540 "California income tax withheld" line (Payments section) shows what was withheld last year; project forward from there. (Your 2025 Schedule A line 5a is a different, and possibly misleading, reference — it's last year's figure, and it shows sales tax instead if you'd elected that option.)</div>
+      </div>
+      <div class="field">
+        <label for="ca2025BalanceOrRefund">2025 CA tax balance paid in 2026 (or refund, enter as negative)</label><input id="ca2025BalanceOrRefund" type="text" inputmode="decimal" class="money-input" value="0">
+        <div class="field-note">A positive number (extra CA tax you paid with your 2025 return when filing it in 2026) is cash paid in 2026, so it counts toward the total below. A negative number (a refund received in 2026) is excluded from that total instead — a refund never reduces the year you actually paid in — but part of it may be taxable federal income in 2026 under the tax-benefit rule if you itemized federally for 2025; this app doesn't compute that cap-limited amount, so add it yourself under "Other ordinary income" if it applies to you.</div>
+      </div>
+      <div class="field">
+        <label for="caEstimatedPaymentsSubtotalDisplay">CA estimated tax payments counted for 2026</label><input id="caEstimatedPaymentsSubtotalDisplay" type="text" class="money-input" value="$0.00" disabled>
+        <div class="field-note">Auto-computed — not editable here. Sum of the four CA quarterly estimated payments entered in the Estimated Tax Payments section below, counting only the ones actually (or, lacking a recorded date, assumed) paid during calendar year 2026. Q4's statutory due date is January 15, 2027, so it's excluded by default unless its own "Date paid" there is set to a 2026 date.</div>
+      </div>
+      <div class="field">
+        <label for="stateIncomeTaxCombinedDisplay">Total CA state tax paid in 2026 (used for SALT deduction)</label><input id="stateIncomeTaxCombinedDisplay" type="text" class="money-input" value="$0.00" disabled>
+        <div class="field-note">Auto-computed — not editable here. Sum of the three fields above. Federal SALT deduction uses whichever of this total and the sales tax estimate below is larger, never both — see "How This Adds Up" in Results for the actual number used.</div>
       </div>
       <div class="field"><label for="salesTaxDeduction">Estimated sales tax deduction</label><input id="salesTaxDeduction" type="text" inputmode="decimal" class="money-input" value="0"></div>
     </div>
@@ -605,19 +648,20 @@
     <div id="rules-config"></div>
   </section>
 
-  <script src="rules/2026.js?v=20261207C"></script>
-  <script src="me.local.js?v=20261207C"></script>
-  <script src="federal.js?v=20261207C"></script>
-  <script src="ca.js?v=20261207C"></script>
-  <script src="roth.js?v=20261207C"></script>
-  <script src="csv.js?v=20261207C"></script>
-  <script src="transactions.js?v=20261207C"></script>
-  <script src="dividends.js?v=20261207C"></script>
-  <script src="adapters/adapter-fidelity.js?v=20261207C"></script>
-  <script src="adapters/adapter-schwab.js?v=20261207C"></script>
-  <script src="adapters/adapter-vanguard.js?v=20261207C"></script>
-  <script src="adapters/adapter-dividend-schedule.js?v=20261207C"></script>
-  <script src="adapters/adapter-download-history.js?v=20261207C"></script>
-  <script src="ui.js?v=20261207C"></script>
+  <script src="rules/2026.js?v=20261209P"></script>
+  <script src="me.local.js?v=20261209P"></script>
+  <script src="federal.js?v=20261209P"></script>
+  <script src="ca.js?v=20261209P"></script>
+  <script src="roth.js?v=20261209P"></script>
+  <script src="csv.js?v=20261209P"></script>
+  <script src="transactions.js?v=20261209P"></script>
+  <script src="dividends.js?v=20261209P"></script>
+  <script src="adapters/adapter-fidelity.js?v=20261209P"></script>
+  <script src="adapters/adapter-schwab.js?v=20261209P"></script>
+  <script src="adapters/adapter-vanguard.js?v=20261209P"></script>
+  <script src="adapters/adapter-dividend-schedule.js?v=20261209P"></script>
+  <script src="adapters/adapter-download-history.js?v=20261209P"></script>
+  <script src="adapters/adapter-etrade-gainloss.js?v=20261209P"></script>
+  <script src="ui.js?v=20261209P"></script>
 </body>
 </html>

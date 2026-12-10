@@ -62,20 +62,24 @@
     'Symbol(CUSIP),Security description,Date acquired,Date sold,Quantity,Cost basis,Proceeds,Short-term gain/loss,Long-term gain/loss\n' +
     'AAPL (037833100),APPLE INC,01/15/2024,06/01/2026,10,"$1,500.00","$2,000.00","","$500.00"\n' +
     'MSFT,MICROSOFT CORP,03/01/2026,06/15/2026,5,"$1,000.00","$900.00","-$100.00",""\n' +
+    'Total,,,,,"$2,500.00","$2,900.00","-$100.00","$500.00"\n' +
     '\n';
 
   var closedLotsResult = AdapterFidelity.parseFidelityClosedLots(closedLotsCsv);
-  Assert.assertEqual(closedLotsResult.lots.length, 2, 'parseFidelityClosedLots: two lots parsed, blank row skipped');
+  Assert.assertEqual(closedLotsResult.lots.length, 2, 'parseFidelityClosedLots: two lots parsed, blank row skipped, a trailing "Total" grand-total row excluded (defensive -- see adapter-schwab.js\'s real-world version of this)');
+  Assert.assertEqual(closedLotsResult.lots.some(function (l) { return l.symbol === 'Total'; }), false, 'parseFidelityClosedLots: no lot is ever the grand-total row itself');
 
   var ltLot = closedLotsResult.lots[0];
   Assert.assertEqual(ltLot.symbol, 'AAPL', 'parseFidelityClosedLots: symbol parsed out of the combined Symbol(CUSIP) field');
   Assert.assertEqual(ltLot.cusip, '037833100', 'parseFidelityClosedLots: CUSIP parsed out of the combined field');
   Assert.assertEqual(ltLot.term, 'LT', 'parseFidelityClosedLots: term inferred from the populated Long-term gain/loss column');
+  Assert.assertClose(ltLot.shares, 10, 'parseFidelityClosedLots: shares parsed from the Quantity column');
 
   var stLot = closedLotsResult.lots[1];
   Assert.assertEqual(stLot.symbol, 'MSFT', 'parseFidelityClosedLots: symbol with no parenthesized CUSIP parses cleanly');
   Assert.assertEqual(stLot.term, 'ST', 'parseFidelityClosedLots: term inferred from the populated Short-term gain/loss column');
   Assert.assertClose(stLot.proceeds - stLot.costBasis, -100, 'parseFidelityClosedLots: proceeds/cost basis parsed as numbers');
+  Assert.assertClose(stLot.shares, 5, 'parseFidelityClosedLots: a later lot\'s shares are parsed too');
 
   // A blank or '-' Cost basis cell means Fidelity didn't report it (e.g.
   // shares transferred in from elsewhere) -- left as `null`, not defaulted
@@ -87,6 +91,14 @@
   var noBasisResult = AdapterFidelity.parseFidelityClosedLots(noBasisCsv);
   Assert.assertEqual(noBasisResult.lots[0].costBasis, null, 'parseFidelityClosedLots: blank Cost basis parses as null, not 0');
   Assert.assertEqual(noBasisResult.lots[1].costBasis, null, 'parseFidelityClosedLots: a bare "-" Cost basis also parses as null');
+
+  // No Quantity column at all (an older/narrower export) -- shares parses
+  // as null, not 0, so ui.js shows "--" rather than a fabricated count.
+  var noQuantityCsv =
+    'Symbol(CUSIP),Security description,Date acquired,Date sold,Cost basis,Proceeds,Short-term gain/loss,Long-term gain/loss\n' +
+    'GME (36467W109),GAMESTOP CORP,01/15/2024,06/01/2026,"$1,500.00","$2,000.00","","$500.00"\n';
+  var noQuantityResult = AdapterFidelity.parseFidelityClosedLots(noQuantityCsv);
+  Assert.assertEqual(noQuantityResult.lots[0].shares, null, 'parseFidelityClosedLots: no Quantity column at all parses shares as null');
 
   // --- parseFidelityTaxSummary ---
   // Modeled on a real "Tax Summary" export's shape (named

@@ -97,10 +97,29 @@
     return { incomeEvents: incomeEvents, treasuryBuys: treasuryBuys, treasuryRedemptions: treasuryRedemptions, warnings: warnings };
   }
 
+  // A real sample seen 2026-12-09 ("Closing Price"/"Cost Basis Method"
+  // columns instead of "Opened Date"/"Term") has no explicit Term column
+  // at all -- every lot was silently defaulting to 'LT' (the `!== 'Short
+  // Term'` fallback), misclassifying actual short-term lots. Falls back
+  // to the same technique adapter-fidelity.js's parseFidelityClosedLots
+  // uses: infer from whichever of the split Long Term/Short Term Gain/
+  // Loss columns is actually populated (a real lot never has both set).
+  // Checks this variant's own column names first, then the original
+  // fixture's plain ones, in case a third variant ever drops Term too.
+  function inferSchwabTerm(record) {
+    var termCell = (record['Term'] || '').trim();
+    if (termCell !== '') return termCell === 'Short Term' ? 'ST' : 'LT';
+
+    var stCell = (record['Short Term (ST) Gain/Loss ($)'] || record['Short Term Gain/Loss'] || '').trim();
+    return (stCell !== '' && stCell !== '--') ? 'ST' : 'LT';
+  }
+
   // Parses the realized gain/loss export. Row 0 is a report-title line,
   // not a header — the real header is row 1. Unlike Fidelity, Schwab
-  // gives an explicit Term column and explicit Wash Sale?/Disallowed Loss
-  // columns, so wash-sale adjustment is implemented here.
+  // usually gives an explicit Term column and explicit Wash Sale?/
+  // Disallowed Loss columns, so wash-sale adjustment is implemented here
+  // — but see inferSchwabTerm for the one real variant without a Term
+  // column.
   function parseSchwabGainLoss(csvText) {
     var rows = Csv.parseCsv(csvText);
     var records = Csv.rowsToObjects(rows, 1);
@@ -110,8 +129,14 @@
     records.forEach(function (record) {
       var symbol = (record['Symbol'] || '').trim();
       if (symbol === '') return; // blank trailing row
+      // The export ends with a grand-total row across every lot above —
+      // Symbol is literally "Total", with the REPORT's aggregate Cost
+      // Basis (CB)/Proceeds in the normal columns, not one more lot (the
+      // user, 2026-12-09, from a real sample: it was being counted as an
+      // extra closed position, roughly doubling the realized gain/loss).
+      if (/^total$/i.test(symbol)) return;
 
-      var term = (record['Term'] || '').trim() === 'Short Term' ? 'ST' : 'LT';
+      var term = inferSchwabTerm(record);
       var isWashSale = (record['Wash Sale?'] || '').trim().toUpperCase() === 'YES';
       var disallowedLoss = isWashSale ? Csv.parseMoney(record['Disallowed Loss']) : 0;
 
@@ -122,10 +147,20 @@
       var costBasisCell = (record['Cost Basis (CB)'] || '').trim();
       var costBasis = (costBasisCell === '' || costBasisCell === '-' || costBasisCell === '--') ? null : Csv.parseMoney(costBasisCell);
 
+      // Schwab's own "Proceeds Per Share"/"Cost Per Share" columns exist
+      // too, but ui.js derives share price as proceeds/shares instead of
+      // reading those directly -- one formula shared by every brokerage
+      // (Fidelity has no equivalent column at all), rather than a
+      // brokerage-specific figure that could round a cent differently.
+      var sharesCell = (record['Quantity'] || '').trim();
       lots.push({
         brokerage: 'schwab',
         symbol: symbol,
-        dateAcquired: record['Opened Date'],
+        shares: sharesCell === '' ? null : Math.abs(Csv.parseMoney(sharesCell)),
+        // "Opened Date" is absent entirely in the no-Term-column variant
+        // above -- `null`, not a fabricated date, same "don't guess"
+        // convention as a missing cost basis.
+        dateAcquired: record['Opened Date'] || null,
         dateSold: record['Closed Date'],
         proceeds: Csv.parseMoney(record['Proceeds']),
         costBasis: costBasis,

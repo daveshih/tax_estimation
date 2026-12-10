@@ -62,6 +62,7 @@ route a try again first (falling back to the browser per-symbol as
 before) in case Yahoo's API becomes usable in the future.
 """
 
+import concurrent.futures
 import csv
 import datetime
 import statistics
@@ -122,6 +123,54 @@ def is_spillover_dividend(ex_date, pay_date, year_end):
     q4_start = datetime.date(year_end.year, 10, 1)
     next_january_end = datetime.date(year_end.year + 1, 1, 31)
     return q4_start <= ex_date <= year_end and pay_date <= next_january_end
+
+
+def estimate_historical_pay_date(ex_date, confirmed, scheduled):
+    """Best-effort real-or-estimated pay date for an already-happened
+    distribution, used only to decide whether it genuinely spilled into
+    January (see project_symbol's prior_year_spillover_ex_date comment
+    below) -- NOT a projection of anything still to come. Checked in
+    order of how directly each source speaks to this EXACT past
+    distribution, most direct first. Returns (pay_date, is_estimate) --
+    is_estimate is False only for tier 1 (a real fact tied to this exact
+    distribution); the webapp surfaces is_estimate to the user (a
+    historical "Pay" date, or a spillover exclusion, that rests on tier
+    2/3 is a best guess, not a confirmed fact, and shouldn't be shown as
+    one -- the user, 2026-12-08: "ensure that dates/dividends that are
+    estimated/extrapolated are flagged as noted as such in the UI").
+    1. Nasdaq's own historical_pay_dates record for this exact ex-date
+       (see fetch_nasdaq_confirmed's docstring) -- a real fact, but only
+       ever present for Nasdaq-*exchange*-listed symbols.
+    2. This symbol's own observed ex-to-pay lag from its official-issuer
+       calendar (`scheduled` -- Vanguard/SPDR/iShares). Not a fact about
+       THIS past distribution specifically, but the same fund's own
+       pattern is highly consistent release to release (confirmed
+       2026-12-08 against SPDR's live 2026 calendar: SPY's ex-to-pay gap
+       is 41-43 days in every one of its four 2026 quarters) -- applying
+       that observed gap to a historical ex-date is a far better-
+       grounded estimate than assuming a universal short lag, especially
+       for exactly the legacy UIT ETFs (SPY, DIA, MDY) this whole
+       spillover mechanism exists for, which have no issuer-direct
+       history source of their own (unlike iShares/Invesco/Vanguard) and
+       whose own site never publishes a prior year's calendar once the
+       current year's replaces it at the same fixed URL.
+    3. Otherwise, the generic PAY_DATE_LAG_BUSINESS_DAYS short-lag
+       assumption -- correct for the vast majority of ordinary (non-UIT)
+       payers, and importantly never OVER-claims a spillover on its own:
+       a couple of business days practically never crosses the Dec
+       31/Jan 1 boundary unless the ex-date itself is in the last few
+       days of December, so this fallback stays safely conservative for
+       every other symbol rather than assuming the worst."""
+    if confirmed:
+        historical = confirmed.get("historical_pay_dates") or {}
+        if ex_date in historical:
+            return historical[ex_date], False
+    if scheduled:
+        lags = [(s["pay_date"] - s["ex_date"]).days for s in scheduled
+                if s.get("pay_date") and s.get("ex_date")]
+        if lags:
+            return ex_date + datetime.timedelta(days=round(statistics.median(lags))), True
+    return add_business_days(ex_date, PAY_DATE_LAG_BUSINESS_DAYS), True
 
 
 def infer_cadence(events):
@@ -236,20 +285,98 @@ def project_symbol(symbol, events, confirmed, year_end, scheduled=None):
     awaiting an import")."""
     today = datetime.date.today()
     year_start = datetime.date(year_end.year, 1, 1)
-    occurred_this_year = [
-        {
+
+    # The mirror image of is_spillover_dividend, looking backward instead
+    # of forward: a real distribution with an ex-date in the PRIOR year's
+    # Q4 may not have actually paid out until January of year_end.year --
+    # meaning an imported brokerage transaction dated in that January is
+    # that prior year's income, not year_end.year's, under the same IRC
+    # Β§852(b)(7) rule (the user, 2026-12-07: dividends paid in the early
+    # part of the year shouldn't be counted toward this tax year if their
+    # declaration was really the prior year's).
+    #
+    # Unlike is_spillover_dividend, this can't just trust a REAL known
+    # pay date for THIS distribution -- Yahoo's trailing history (the one
+    # source that covers every symbol) only ever reports the ex-date, so
+    # whether this one actually spilled has to be resolved via
+    # estimate_historical_pay_date (real issuer data when available,
+    # else a same-fund calendar-derived estimate, else the generic
+    # short-lag assumption -- see its own docstring). This was previously
+    # skipped entirely: ANY Q4 ex-date was reported as a spillover
+    # candidate regardless of whether its pay date was ever actually
+    # likely to land in January, which wrongly excluded a January
+    # transaction from this year's totals for literally any symbol with
+    # a Q4 distribution (i.e. nearly every holding) -- not just the
+    # legacy UIT ETFs (SPY, DIA, MDY) this mechanism exists for (the
+    # user, 2026-12-08: "when I switch the dividend chart to ex-date...
+    # there are no entries at all in January").
+    prior_year_q4_start = datetime.date(year_end.year - 1, 10, 1)
+    prior_year_q4_end = datetime.date(year_end.year - 1, 12, 31)
+    prior_year_next_january_end = datetime.date(year_end.year, 1, 31)
+    prior_year_candidate = max(
+        (e for e in events if prior_year_q4_start <= e["date"] <= prior_year_q4_end),
+        key=lambda e: e["date"],
+        default=None,
+    )
+    prior_year_spillover_ex_date = None
+    # Only meaningful when prior_year_spillover_ex_date above is actually
+    # set -- True when that determination rests on a calendar-derived or
+    # generic-lag ESTIMATE rather than a real pay-date fact (tier 1 of
+    # estimate_historical_pay_date), so the webapp can flag it rather
+    # than presenting a guess as a confirmed exclusion (the user,
+    # 2026-12-08: "ensure that dates/dividends that are estimated/
+    # extrapolated are flagged as noted as such in the UI").
+    prior_year_spillover_estimated = False
+    if prior_year_candidate is not None:
+        candidate_pay_date = prior_year_candidate.get("pay_date")
+        candidate_pay_date_is_estimate = candidate_pay_date is None
+        if candidate_pay_date is None:
+            candidate_pay_date, candidate_pay_date_is_estimate = estimate_historical_pay_date(
+                prior_year_candidate["date"], confirmed, scheduled
+            )
+        if prior_year_q4_end < candidate_pay_date <= prior_year_next_january_end:
+            prior_year_spillover_ex_date = prior_year_candidate["date"]
+            prior_year_spillover_estimated = candidate_pay_date_is_estimate
+
+    occurred_this_year = []
+    for e in events:
+        if not (year_start <= e["date"] <= year_end):
+            continue
+        # Real when an issuer-direct source gave one for this exact
+        # distribution, else the same real-or-estimated resolution
+        # prior_year_spillover_ex_date above uses -- not just the flat
+        # short-lag guess every entry used to get regardless of whether
+        # a real pay date was actually known for it.
+        pay_date = e.get("pay_date")
+        pay_date_is_estimate = pay_date is None
+        if pay_date is None:
+            pay_date, pay_date_is_estimate = estimate_historical_pay_date(e["date"], confirmed, scheduled)
+        occurred_this_year.append({
             "date": e["date"], "amount": e["amount"],
             # Not just "is the ex-date in the past" -- see
             # PAY_DATE_LAG_BUSINESS_DAYS above for why this needs its
             # likely pay date, not its ex-date, to have passed.
-            "occurred": add_business_days(e["date"], PAY_DATE_LAG_BUSINESS_DAYS) <= today,
-        }
-        for e in events if year_start <= e["date"] <= year_end
-    ]
+            "occurred": pay_date <= today,
+            # `date` above keeps meaning exactly what it always has (the
+            # real ex-date, straight from trailing history -- used as-is
+            # by project_symbol's own callers, e.g. dividends.js's
+            # projectHoldings for dating the income event). `payDate` is
+            # an additional display-only date -- the webapp shows both
+            # when they differ, so a distribution near a tax-year
+            # boundary shows which date actually governs it (the user,
+            # 2026-12-08: "right now we only list Pay Date, which can be
+            # confusing"). `payDateEstimated` tells the webapp whether
+            # that date is a real issuer/Nasdaq fact or a best guess, so
+            # it can be shown as such rather than as settled fact.
+            "payDate": pay_date,
+            "payDateEstimated": pay_date_is_estimate,
+        })
 
     if not events:
         return {
             "symbol": symbol, "status": "unprojectable", "upcoming": [],
+            "prior_year_spillover_ex_date": prior_year_spillover_ex_date,
+            "prior_year_spillover_estimated": prior_year_spillover_estimated,
             "note": "No dividend history found for this symbol via Yahoo Finance -- "
                     "either it doesn't distribute, or the symbol wasn't recognized.",
         }
@@ -260,6 +387,8 @@ def project_symbol(symbol, events, confirmed, year_end, scheduled=None):
     if cadence is None:
         return {
             "symbol": symbol, "status": "unprojectable", "upcoming": occurred_this_year,
+            "prior_year_spillover_ex_date": prior_year_spillover_ex_date,
+            "prior_year_spillover_estimated": prior_year_spillover_estimated,
             "note": f"Only {len(events)} distribution(s) in trailing history -- not enough to "
                     "infer a reliable cadence. Last seen: " + last["date"].isoformat() +
                     f" (${last['amount']:.4f}/share). Enter an estimate manually if needed.",
@@ -286,6 +415,8 @@ def project_symbol(symbol, events, confirmed, year_end, scheduled=None):
         return {
             "symbol": symbol, "status": "unprojectable", "upcoming": occurred_this_year,
             "amount_per_share": amount_per_share, "distributions_per_year": distributions_per_year, "frequency": frequency,
+            "prior_year_spillover_ex_date": prior_year_spillover_ex_date,
+            "prior_year_spillover_estimated": prior_year_spillover_estimated,
             "note": f"Cadence projection ({estimated_next.isoformat()}) is already in the past -- "
                     "distribution history may be stale or cadence has shifted. Last seen: " +
                     last["date"].isoformat() + ". Not projected; re-run this script or check manually.",
@@ -378,8 +509,20 @@ def project_symbol(symbol, events, confirmed, year_end, scheduled=None):
     # occurrence can carry a Nasdaq-confirmed amount; later ones fall back
     # to the same flat trailing-amount assumption as the rest of this
     # function.
+    # `date` on each entry below keeps meaning exactly what it always has
+    # (the pay date -- see project_symbol's own callers, e.g.
+    # dividends.js's projectHoldings, which dates the income event by
+    # this field). `exDate` is added only on the very first occurrence,
+    # and only display-only when it actually differs from `date` --
+    # that's the one occurrence this function resolves a real ex_date
+    # for (via `confirmed`/`scheduled`/the cadence estimate, all captured
+    # in the outer `ex_date` local above); every later cadence-stepped
+    # occurrence has no separate ex-date tracking at all, so there's
+    # nothing truthful to show beyond `date` itself (same "assumed same
+    # as ex-date" limitation already noted elsewhere in this function).
     projected_future = []
     cursor_date, cursor_amount = pay_date, amount_per_share
+    is_first = True
     if spillover:
         # cursor_date (pay_date) is after year_end, so the while loop below
         # would otherwise skip this occurrence entirely -- but it still
@@ -387,13 +530,21 @@ def project_symbol(symbol, events, confirmed, year_end, scheduled=None):
         # is_spillover_dividend), so it's added here explicitly. The loop
         # that follows naturally adds nothing further: the next cadence
         # step is later still, with no spillover rule covering it.
-        projected_future.append({"date": cursor_date, "amount": cursor_amount, "occurred": False})
+        entry = {"date": cursor_date, "amount": cursor_amount, "occurred": False}
+        if ex_date != cursor_date:
+            entry["exDate"] = ex_date
+        projected_future.append(entry)
         cursor_date = cursor_date + datetime.timedelta(days=cadence["median_days"])
         cursor_amount = last["amount"]
+        is_first = False
     while cursor_date <= year_end:
-        projected_future.append({"date": cursor_date, "amount": cursor_amount, "occurred": False})
+        entry = {"date": cursor_date, "amount": cursor_amount, "occurred": False}
+        if is_first and ex_date != cursor_date:
+            entry["exDate"] = ex_date
+        projected_future.append(entry)
         cursor_date = cursor_date + datetime.timedelta(days=cadence["median_days"])
         cursor_amount = last["amount"]
+        is_first = False
 
     # occurred_this_year's dates are all <= today (real history) and
     # projected_future's are all >= today (estimated_next, or a
@@ -406,6 +557,8 @@ def project_symbol(symbol, events, confirmed, year_end, scheduled=None):
             "symbol": symbol, "status": "next-year", "ex_date": ex_date, "pay_date": pay_date,
             "amount_per_share": amount_per_share, "confidence": confidence,
             "distributions_per_year": distributions_per_year, "frequency": frequency, "upcoming": upcoming,
+            "prior_year_spillover_ex_date": prior_year_spillover_ex_date,
+            "prior_year_spillover_estimated": prior_year_spillover_estimated,
             "note": f"Estimated to land on {pay_date.isoformat()}, after {year_end.isoformat()} -- "
                     f"not counted toward this tax year. {note}",
         }
@@ -420,6 +573,8 @@ def project_symbol(symbol, events, confirmed, year_end, scheduled=None):
         "symbol": symbol, "status": "included", "ex_date": ex_date, "pay_date": pay_date,
         "amount_per_share": amount_per_share, "confidence": confidence,
         "distributions_per_year": distributions_per_year, "frequency": frequency, "upcoming": upcoming, "note": note,
+        "prior_year_spillover_ex_date": prior_year_spillover_ex_date,
+        "prior_year_spillover_estimated": prior_year_spillover_estimated,
     }
 
 
@@ -492,36 +647,67 @@ def fetch_and_project(symbol, year_end):
     projection was possible. Also derives a trailing annualized yield
     (last known per-share distribution x distributions/year, over price)
     whenever both a cadence and a price are available -- still nothing
-    here depends on how many shares are actually held."""
-    try:
-        events, price = fetch_history(symbol)
-    except Exception as e:
-        # One symbol's fetch failing (bad ticker, network hiccup, rate
-        # limit exhausted after retries, an unexpected response shape)
-        # must never take down the rest of the batch -- flag this
-        # symbol and keep going.
-        print(f"  {symbol}: dividend history fetch failed -- {e}", file=sys.stderr, flush=True)
-        return {"symbol": symbol, "status": "unprojectable", "note": f"Fetch failed: {e}"}
+    here depends on how many shares are actually held.
 
+    The three fetches below -- history, Nasdaq's confirmation, and the
+    official-calendar PDFs -- each hit a different, unrelated source and
+    none needs another's result (project_symbol just combines whatever
+    came back), so Nasdaq and the calendar are kicked off on background
+    threads to run concurrently with the history fetch instead of paying
+    for all three one after another. This doesn't increase the request
+    rate to any single host -- same one request to each host as before,
+    just overlapping in wall-clock time rather than queued -- so it
+    doesn't trade away the politeness REQUEST_DELAY_SECONDS exists for
+    (that delay is about pacing requests to the SAME host across
+    consecutive symbols, not these three different hosts within one).
+    The history fetch itself stays on this (the caller's) thread rather
+    than also going on a background one: it's the one call that can fall
+    back to a local headless browser (fetch_chart_data_via_browser), and
+    Playwright's sync API isn't safe to drive from more than one thread --
+    since fetch_and_project is itself always called for one symbol at a
+    time (see main()'s loop), that keeps every browser interaction on a
+    single thread for the whole run."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        # Nasdaq is an opportunistic override on top of whichever history
+        # source gets used below (see project_symbol's `confirmed`
+        # parameter) -- it mostly only fires for individual Nasdaq-listed
+        # stocks, not the funds the issuer-direct sources cover, so this
+        # rarely overlaps with them in practice.
+        nasdaq_future = pool.submit(dividend_sources.fetch_nasdaq_confirmed, symbol)
+        # Date-only counterpart to the (date+amount) confirmation above --
+        # see dividend_sources.fetch_official_calendar's own docstring.
+        # Checked regardless of whether Nasdaq already confirmed
+        # something: cheap once the three issuer PDFs are cached (a dict
+        # lookup), and project_symbol itself prefers `confirmed` over
+        # `scheduled` when both apply.
+        calendar_future = pool.submit(dividend_sources.fetch_official_calendar, symbol)
+
+        try:
+            events, price = fetch_history(symbol)
+        except Exception as e:
+            # One symbol's fetch failing (bad ticker, network hiccup, rate
+            # limit exhausted after retries, an unexpected response shape)
+            # must never take down the rest of the batch -- flag this
+            # symbol and keep going. The two background lookups above are
+            # already in flight regardless (started before this fetch, not
+            # after it, to actually run concurrently) and this `with`
+            # block waits for them on the way out either way -- their
+            # results just go unused here.
+            print(f"  {symbol}: dividend history fetch failed -- {e}", file=sys.stderr, flush=True)
+            return {"symbol": symbol, "status": "unprojectable", "note": f"Fetch failed: {e}"}
+
+        confirmed = nasdaq_future.result()
+        scheduled = calendar_future.result()
+
+    # Printed after the fact, in the same order as before, rather than
+    # inline as each fetch finishes -- the three above now genuinely
+    # overlap in time, so interleaving their progress lines with each
+    # other (and with whichever one dividend_sources.py itself prints
+    # mid-fetch) would read as a shuffled mess instead of a clear trace.
     price_note = f"${price:.2f}" if price is not None else "no price available"
     print(f"  {symbol}: got {len(events)} distribution(s) of history, {price_note}", file=sys.stderr, flush=True)
-
-    # Nasdaq is still checked as an opportunistic override on top of
-    # whichever history source was actually used above (see
-    # project_symbol's `confirmed` parameter) -- it mostly only fires for
-    # individual Nasdaq-listed stocks, not the funds the issuer-direct
-    # sources above cover, so this rarely overlaps with them in practice.
-    confirmed = dividend_sources.fetch_nasdaq_confirmed(symbol)
     print(f"  {symbol}: confirmation {'found (' + confirmed['source_label'] + ')' if confirmed else 'not available'}",
           file=sys.stderr, flush=True)
-
-    # Date-only counterpart to the (date+amount) confirmation above --
-    # see dividend_sources.fetch_official_calendar's own docstring.
-    # Checked regardless of whether Nasdaq already confirmed something:
-    # cheap once the three issuer PDFs are cached (a dict lookup), and
-    # project_symbol itself prefers `confirmed` over `scheduled` when
-    # both apply.
-    scheduled = dividend_sources.fetch_official_calendar(symbol)
     print(f"  {symbol}: official calendar {'found (' + scheduled[0]['source_label'] + ')' if scheduled else 'not available'}",
           file=sys.stderr, flush=True)
 
@@ -588,7 +774,8 @@ def main():
     with open(out_path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["Symbol", "Status", "Frequency", "ExDate", "PayDate", "AmountPerShare",
-                          "AnnualizedYield", "Price", "Confidence", "DistributionsThisYear", "Note"])
+                          "AnnualizedYield", "Price", "Confidence", "DistributionsThisYear",
+                          "PriorYearSpilloverExDate", "PriorYearSpilloverEstimated", "Note"])
         for r in rows:
             writer.writerow([
                 r["symbol"],
@@ -600,11 +787,39 @@ def main():
                 f"{r['annualized_yield']:.6f}" if r.get("annualized_yield") is not None else "",
                 r.get("price", "") or "",
                 r.get("confidence", ""),
-                # "date:amount:occurred" per entry -- occurred is "1" for a
-                # real, already-happened distribution (straight from
-                # trailing history) or "0" for one this cadence projects
-                # into the future. See project_symbol's own comment.
-                ";".join(f"{d['date'].isoformat()}:{d['amount']}:{1 if d.get('occurred') else 0}" for d in r.get("upcoming", [])),
+                # "date:amount:occurred:exDate:payDate:payDateEstimated" per
+                # entry -- occurred is "1" for a real, already-happened
+                # distribution (straight from trailing history) or "0"
+                # for one this cadence projects into the future. `date`
+                # is unchanged from before exDate/payDate existed (see
+                # project_symbol's own comment on each); the trailing
+                # fields are optional/blank when not separately known --
+                # an older CSV on disk still parses the same way (see
+                # adapter-dividend-schedule.js's backward-compat note).
+                # payDateEstimated is "1" when payDate (present only on
+                # an occurred=1 entry) is a best guess rather than a real
+                # issuer/Nasdaq fact (see estimate_historical_pay_date) --
+                # blank whenever payDate itself is blank, since there's
+                # nothing to qualify.
+                ";".join(
+                    f"{d['date'].isoformat()}:{d['amount']}:{1 if d.get('occurred') else 0}:" +
+                    f"{d['exDate'].isoformat() if d.get('exDate') else ''}:" +
+                    f"{d['payDate'].isoformat() if d.get('payDate') else ''}:" +
+                    (("1" if d.get('payDateEstimated') else "0") if d.get('payDate') else '')
+                    for d in r.get("upcoming", [])
+                ),
+                # The prior tax year's own Q4 ex-date, if trailing history
+                # has one -- see project_symbol's own comment on
+                # prior_year_spillover_ex_date. The webapp matches this
+                # against an imported brokerage transaction's pay date to
+                # tell a real January distribution that's actually last
+                # year's spillover income apart from this year's own.
+                r["prior_year_spillover_ex_date"].isoformat() if r.get("prior_year_spillover_ex_date") else "",
+                # Whether the exclusion above rests on a real pay-date
+                # fact or an estimate (see project_symbol's own comment
+                # on prior_year_spillover_estimated) -- blank whenever
+                # PriorYearSpilloverExDate itself is blank.
+                ("1" if r.get("prior_year_spillover_estimated") else "0") if r.get("prior_year_spillover_ex_date") else "",
                 r["note"],
             ])
 

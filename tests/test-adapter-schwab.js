@@ -15,22 +15,51 @@
     '"DASH","DOORDASH INC CLASS A","11/18/2026","02/20/2024","27","$178.54","$122.67","$4,820.50","$3,312.10","$1,508.40","45.54%","$1,508.40","","Long Term","$3,312.10","No","","11/18/2026","","","","","","",""\n' +
     '"VTEC","VANGUARD CALIFORNIA TAX-EXEMPT BOND ETF","10/14/2026","09/10/2026","2,500.00","$119.34","$121.37","$298,350.00","$303,425.00","-$5,075.00","-1.67%","","-$5,075.00","Short Term","$303,425.00","No","","10/14/2026","","","","","","",""\n' +
     '"WASH","SOME WASH SALE STOCK","06/01/2026","01/01/2026","10","$90.00","$100.00","$900.00","$1,000.00","-$100.00","-10.00%","","-$100.00","Short Term","$1,000.00","Yes","$40.00","06/01/2026","","","","","","",""\n' +
+    '"Total","","","","","","","$304,070.50","$307,737.10","-$3,666.60","-1.21%","$1,508.40","","-$5,175.00","","","","","","","","","","",""\n' +
     '\n';
 
   var gainLossResult = AdapterSchwab.parseSchwabGainLoss(gainLossCsv);
-  Assert.assertEqual(gainLossResult.lots.length, 3, 'parseSchwabGainLoss: title row skipped, three real lots parsed');
+  Assert.assertEqual(gainLossResult.lots.length, 3, 'parseSchwabGainLoss: title row skipped, three real lots parsed, trailing "Total" grand-total row excluded');
+  Assert.assertEqual(gainLossResult.lots.some(function (l) { return l.symbol === 'Total'; }), false, 'parseSchwabGainLoss: no lot is ever the grand-total row itself');
 
   var dashLot = gainLossResult.lots[0];
   Assert.assertEqual(dashLot.term, 'LT', 'parseSchwabGainLoss: explicit "Long Term" Term column read directly');
   Assert.assertClose(dashLot.proceeds, 4820.50, 'parseSchwabGainLoss: proceeds parsed');
   Assert.assertClose(dashLot.costBasis, 3312.10, 'parseSchwabGainLoss: cost basis parsed');
   Assert.assertEqual(dashLot.washSaleDisallowed, 0, 'parseSchwabGainLoss: "No" wash sale -> zero disallowed');
+  Assert.assertClose(dashLot.shares, 27, 'parseSchwabGainLoss: shares parsed from the Quantity column');
 
   var vtecLot = gainLossResult.lots[1];
   Assert.assertEqual(vtecLot.term, 'ST', 'parseSchwabGainLoss: explicit "Short Term" Term column read directly');
+  Assert.assertClose(vtecLot.shares, 2500, 'parseSchwabGainLoss: a comma-formatted Quantity ("2,500.00") still parses');
 
   var washLot = gainLossResult.lots[2];
   Assert.assertEqual(washLot.washSaleDisallowed, 40, 'parseSchwabGainLoss: "Yes" wash sale carries the Disallowed Loss amount');
+
+  // --- parseSchwabGainLoss: the real no-Term-column variant (2026-12-09) ---
+  //
+  // Modeled on a real sample: no "Term" or "Opened Date" column at all,
+  // term split across "Long Term (LT) Gain/Loss ($)"/"Short Term (ST)
+  // Gain/Loss ($)" instead -- the bug this was built to catch is PWZ (a
+  // real short-term lot) silently coming back 'LT' because the old code
+  // only ever checked a "Term" column that doesn't exist in this export.
+
+  var noTermColumnCsv =
+    '"Realized Gain/Loss for ...169 for 01/01/2026 to 12/09/2026 as of Wed Dec 09  18:12:13 EDT 2026","","","","","","","","","","","","","","","","","","","","","","",""\n' +
+    '"Symbol","Name","Closed Date","Quantity","Closing Price","Cost Basis Method","Proceeds","Cost Basis (CB)","Total Gain/Loss ($)","Total Gain/Loss (%)","Long Term (LT) Gain/Loss ($)","Long Term (LT) Gain/Loss (%)","Short Term (ST) Gain/Loss ($)","Short Term (ST) Gain/Loss (%)","Wash Sale?","Disallowed Loss","Transaction Closed Date","Transaction Cost Basis","Total Transaction Gain/Loss ($)","Total Transaction Gain/Loss (%)","LT Transaction Gain/Loss ($)","LT Transaction Gain/Loss (%)","ST Transaction Gain/Loss ($)","ST Transaction Gain/Loss (%)"\n' +
+    '"PWZ","INVESCO CALIFORNIA AMT-FREE MUNI BD ETF","09/10/2026","15,616","$23.08","FIFO","$360,414.62","$378,133.66","-$17,719.04","-4.69%","--","--","-$17,719.04","-4.69%","No","","09/10/2026","","","","","","",""\n' +
+    '"DASH","DOORDASH INC CLASS A","11/18/2026","32","$168.56","Specific Lots","$5,393.81","$3,757.76","$1,636.05","43.54%","$1,636.05","43.54%","--","--","No","","11/18/2026","","","","","","",""\n' +
+    '"Total","","","","","","$5,754,196.43","$5,886,296.39","-$40,167.41","-2.3790123865459374%","$3,098.74","44.66047122984417%","-$43,266.15","-2.573116906877036%","","","","","","","","","",""\n';
+
+  var noTermColumnResult = AdapterSchwab.parseSchwabGainLoss(noTermColumnCsv);
+  Assert.assertEqual(noTermColumnResult.lots.length, 2, 'parseSchwabGainLoss: no-Term-column variant still parses its two real lots and excludes the Total row');
+
+  var pwzLot = noTermColumnResult.lots[0];
+  Assert.assertEqual(pwzLot.term, 'ST', 'parseSchwabGainLoss: no Term column -- inferred ST from the populated Short Term (ST) Gain/Loss ($) column, not silently defaulted to LT');
+  Assert.assertEqual(pwzLot.dateAcquired, null, 'parseSchwabGainLoss: no Opened Date column at all -- null, not a fabricated date');
+
+  var dashLotNoTerm = noTermColumnResult.lots[1];
+  Assert.assertEqual(dashLotNoTerm.term, 'LT', 'parseSchwabGainLoss: no Term column -- inferred LT from the populated Long Term (LT) Gain/Loss ($) column');
 
   // A blank or '--' Cost Basis (CB) cell means Schwab didn't report it --
   // left as `null`, not defaulted to 0, same reasoning as adapter-fidelity.js.

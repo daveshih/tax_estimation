@@ -113,6 +113,62 @@
   Assert.assertClose(ignoredAndUnrecognized.totals.nonQualifiedDividends, 0, 'applySymbolMap: ignore/unrecognized events contribute nothing');
   Assert.assertEqual(ignoredAndUnrecognized.needsMapping.length, 0, 'applySymbolMap: ignore/unrecognized events never appear in needsMapping');
 
+  var spilloverFlaggedEvents = [
+    { symbol: 'UNKNOWN', amount: 300, category: 'ordinary_dividend', spilloverExcluded: true }
+  ];
+  var spilloverFlaggedResult = Transactions.applySymbolMap(spilloverFlaggedEvents, {});
+  Assert.assertClose(spilloverFlaggedResult.totals.nonQualifiedDividends, 0, 'applySymbolMap: a spilloverExcluded event is skipped entirely, even though it would otherwise need mapping');
+  Assert.assertEqual(spilloverFlaggedResult.needsMapping.length, 0, 'applySymbolMap: a spilloverExcluded event never appears in needsMapping either');
+
+  // --- flagPriorYearSpilloverDividends ---
+  // IRC Β§852(b)(7): an actual (already-received) distribution the
+  // brokerage dated in January can really be the PRIOR tax year's income
+  // if its declaration's ex-date was the prior year's Q4 -- see
+  // scripts/fetch_dividend_schedule.py's prior_year_spillover_ex_date.
+
+  var schedule = {
+    SPY: { priorYearSpilloverExDate: '2025-12-18' }, // no priorYearSpilloverEstimated at all -- pre-2026-12-08 import, or a real fact
+    VTI: { priorYearSpilloverExDate: '2024-12-20' },
+    MDY: { priorYearSpilloverExDate: '2025-12-18', priorYearSpilloverEstimated: true }
+  };
+
+  var spyJan = { symbol: 'SPY', date: '01/29/2026', amount: 650, category: 'ordinary_dividend' };
+  var spyFeb = { symbol: 'SPY', date: '02/15/2026', amount: 650, category: 'ordinary_dividend' };
+  var vtiJan = { symbol: 'VTI', date: '01/15/2026', amount: 300, category: 'qualified_dividend' }; // VTI's schedule import is stale -- its recorded ex-date is Q4 2024, not Q4 2025 (the year that actually precedes 2026)
+  var noScheduleJan = { symbol: 'NOSCHEDULE', date: '01/10/2026', amount: 100, category: 'ordinary_dividend' };
+  var spyInterestJan = { symbol: 'SPY', date: '01/29/2026', amount: 650, category: 'interest' }; // not a RIC distribution -- the rule doesn't apply
+  var spyProjectedJan = { symbol: 'SPY', date: '01/29/2026', amount: 650, category: 'ordinary_dividend', brokerage: 'projected' };
+  var mdyJan = { symbol: 'MDY', date: '01/29/2026', amount: 420, category: 'ordinary_dividend' }; // MDY's spillover exclusion is an ESTIMATE, not a confirmed fact
+
+  var flaggedEvents = [spyJan, spyFeb, vtiJan, noScheduleJan, spyInterestJan, spyProjectedJan, mdyJan];
+  Transactions.flagPriorYearSpilloverDividends(flaggedEvents, schedule, 2026);
+
+  Assert.assertEqual(spyJan.spilloverExcluded, true, 'flagPriorYearSpilloverDividends: a January-paid dividend matching a recorded Q4-prior-year ex-date is flagged');
+  Assert.assertEqual(spyJan.spilloverExDate, '2025-12-18', 'flagPriorYearSpilloverDividends: the matched ex-date is carried onto the event');
+  Assert.assertEqual(spyJan.spilloverNote.indexOf('852(b)(7)') !== -1, true, 'flagPriorYearSpilloverDividends: the note cites the spillover-dividend rule');
+  Assert.assertEqual(spyJan.spilloverExDateEstimated, false, 'flagPriorYearSpilloverDividends: no priorYearSpilloverEstimated on the schedule import means not estimated');
+  Assert.assertEqual(spyJan.spilloverNote.indexOf('estimated') !== -1, false, 'flagPriorYearSpilloverDividends: a non-estimated exclusion\'s note has no "estimated" caveat');
+
+  Assert.assertEqual(mdyJan.spilloverExcluded, true, 'flagPriorYearSpilloverDividends: MDY is flagged the same as SPY above');
+  Assert.assertEqual(mdyJan.spilloverExDateEstimated, true, 'flagPriorYearSpilloverDividends: MDY\'s schedule import carries priorYearSpilloverEstimated=true through onto the event');
+  Assert.assertEqual(mdyJan.spilloverNote.indexOf('estimated') !== -1, true, 'flagPriorYearSpilloverDividends: an estimated exclusion\'s note says so, so it isn\'t presented as a confirmed fact');
+
+  Assert.assertEqual(spyFeb.spilloverExcluded, undefined, 'flagPriorYearSpilloverDividends: a February pay date is outside the spillover rule\'s January window -- not flagged');
+  Assert.assertEqual(vtiJan.spilloverExcluded, undefined, 'flagPriorYearSpilloverDividends: a stale schedule import (ex-date year doesn\'t match taxYear-1) is not trusted to flag a match');
+  Assert.assertEqual(noScheduleJan.spilloverExcluded, undefined, 'flagPriorYearSpilloverDividends: no Dividend Schedule data for this symbol at all -- can\'t be confirmed, so not flagged');
+  Assert.assertEqual(spyInterestJan.spilloverExcluded, undefined, 'flagPriorYearSpilloverDividends: interest isn\'t a RIC distribution -- the spillover rule doesn\'t apply to it');
+  Assert.assertEqual(spyProjectedJan.spilloverExcluded, undefined, 'flagPriorYearSpilloverDividends: a projected entry\'s date is already ex/record-based -- never flagged');
+
+  // Recomputed fresh every call: a stale flag from an earlier call (e.g. a
+  // tax-year change) is cleared, not left stuck, when it no longer applies.
+  var staleFlagged = { symbol: 'NOSCHEDULE', date: '01/10/2026', amount: 100, category: 'ordinary_dividend', spilloverExcluded: true, spilloverExDate: '2024-12-01', spilloverExDateEstimated: true, spilloverNote: 'stale' };
+  Transactions.flagPriorYearSpilloverDividends([staleFlagged], schedule, 2026);
+  Assert.assertEqual(staleFlagged.spilloverExcluded, undefined, 'flagPriorYearSpilloverDividends: a stale flag that no longer applies is cleared, not left stuck');
+  Assert.assertEqual(staleFlagged.spilloverExDateEstimated, undefined, 'flagPriorYearSpilloverDividends: a stale spilloverExDateEstimated flag is cleared too, not left stuck');
+
+  var spyAggregation = Transactions.aggregateTransactions({ incomeEvents: [spyJan, spyFeb], symbolMap: {} });
+  Assert.assertClose(spyAggregation.nonQualifiedDividends, 650, 'aggregateTransactions: only the non-flagged SPY distribution (Feb) counts toward the tax totals -- the flagged January one is excluded');
+
   // --- matchTreasuryRedemptions ---
 
   var fullMatch = Transactions.matchTreasuryRedemptions(

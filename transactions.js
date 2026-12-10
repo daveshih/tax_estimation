@@ -5,8 +5,13 @@
 // CSV columns into these normalized shapes; nothing in this file knows
 // about Fidelity- or Schwab-specific formats.
 //
-//   saleLot:        { brokerage, symbol, dateAcquired, dateSold, proceeds,
-//                     costBasis, term: 'ST'|'LT', washSaleDisallowed, source }
+//   saleLot:        { brokerage, symbol, shares, dateAcquired, dateSold,
+//                     proceeds, costBasis, term: 'ST'|'LT',
+//                     washSaleDisallowed, source }
+//                   `shares` is null for a lot whose source export has no
+//                   quantity column (none currently) or for one imported
+//                   before 2026-12-08, when this field was added — ui.js
+//                   shows "—" for either rather than a fabricated count.
 //   incomeEvent:    { brokerage, date, symbol, action, amount, category }
 //                   category: 'qualified_dividend' | 'ordinary_dividend' |
 //                     'interest' | 'capital_gain_distribution' | 'ignore' |
@@ -131,12 +136,80 @@
     };
   }
 
+  // IRC Β§852(b)(7)'s spillover-dividend rule, applied in reverse to a
+  // REAL (already-received) distribution: a brokerage transaction's own
+  // date is always its pay date, never its ex/record date, so there's no
+  // way to tell directly whether a January-dated dividend/capital-gain
+  // distribution was actually declared the PRIOR calendar year's Q4 (and
+  // so belongs to THAT year's taxes, not this one) from the transaction
+  // alone. scripts/fetch_dividend_schedule.py separately records, per
+  // symbol, the most recent Q4-of-(taxYear-1) ex-date its trailing
+  // history found (see that script's prior_year_spillover_ex_date) --
+  // whenever a real transaction for that symbol lands in January of
+  // taxYear, it's that recorded distribution's payout (a fund has at
+  // most one distribution that straddles the year boundary), so it's
+  // tagged spilloverExcluded/spilloverExDate/spilloverNote rather than
+  // removed outright -- still a normal, visible, editable row (see
+  // ui.js's buildIncomeEventRow), just excluded from this tax year's
+  // totals (applySymbolMap, below, skips a flagged event) and annotated
+  // with why. Recomputed fresh on every call (clearing any stale flag
+  // first) since the current tax year or the imported schedule can both
+  // change between calls -- never persisted as a standalone fact about
+  // the record itself. Only applies to actual (non-'projected') RIC
+  // distributions -- interest isn't subject to this rule, and a
+  // projected entry's date already reflects the best-known ex/record
+  // date (see dividends.js's projectHoldings).
+  var SPILLOVER_RIC_CATEGORIES = { ordinary_dividend: true, qualified_dividend: true, capital_gain_distribution: true };
+
+  function flagPriorYearSpilloverDividends(incomeEvents, dividendScheduleBySymbol, taxYear) {
+    dividendScheduleBySymbol = dividendScheduleBySymbol || {};
+    var priorYear = taxYear - 1;
+
+    (incomeEvents || []).forEach(function (event) {
+      delete event.spilloverExcluded;
+      delete event.spilloverExDate;
+      delete event.spilloverExDateEstimated;
+      delete event.spilloverNote;
+
+      if (event.brokerage === 'projected') return;
+      if (!SPILLOVER_RIC_CATEGORIES[event.category]) return;
+
+      var paidOn = parseDateFlexible(event.date);
+      if (!paidOn || paidOn.getFullYear() !== taxYear || paidOn.getMonth() !== 0) return; // only January of taxYear is in scope
+
+      var symbol = (event.symbol || '').trim().toUpperCase();
+      var schedule = dividendScheduleBySymbol[symbol];
+      var exDate = schedule && schedule.priorYearSpilloverExDate;
+      if (!exDate || exDate.slice(0, 4) !== String(priorYear)) return; // no (or stale/mismatched-year) schedule data for this symbol
+
+      event.spilloverExcluded = true;
+      event.spilloverExDate = exDate;
+      // Whether THIS exclusion rests on a real pay-date fact or an
+      // estimate (calendar-derived lag, or the generic short-lag guess --
+      // see fetch_dividend_schedule.py's estimate_historical_pay_date) --
+      // ui.js flags an estimated exclusion rather than presenting it as
+      // confirmed (the user, 2026-12-08: "ensure that dates/dividends
+      // that are estimated/extrapolated are flagged as noted as such in
+      // the UI").
+      event.spilloverExDateEstimated = !!(schedule && schedule.priorYearSpilloverEstimated);
+      event.spilloverNote = 'Ex-date ' + exDate + ' falls in tax year ' + priorYear + ', not ' + taxYear +
+        ' — per IRC §852(b)(7)\'s spillover-dividend rule, this is ' + priorYear +
+        ' income, excluded from ' + taxYear + ' totals.' +
+        (event.spilloverExDateEstimated
+          ? ' Its pay date is estimated, not a confirmed issuer fact, so this exclusion is a best guess.'
+          : '');
+    });
+
+    return incomeEvents;
+  }
+
   // Sums splitIncomeEventBySymbolMap across all events, and separately
   // tracks which unmapped symbols contributed to the total (the "needs
   // mapping" list) — qualified_dividend/capital_gain_distribution events
   // bypass the Symbol Map entirely regardless of symbol (see
   // splitIncomeEventBySymbolMap's own comment for why), so they never
-  // appear there.
+  // appear there. A spilloverExcluded event (see flagPriorYearSpilloverDividends
+  // above) is skipped entirely -- it belongs to a different tax year.
   function applySymbolMap(incomeEvents, symbolMap) {
     symbolMap = symbolMap || {};
 
@@ -153,6 +226,7 @@
     var ytdBySymbol = {}; // unmapped symbols, for the "needs mapping" list
 
     incomeEvents.forEach(function (event) {
+      if (event.spilloverExcluded) return;
       var split = splitIncomeEventBySymbolMap(event, symbolMap);
       if (!split) return;
 
@@ -230,10 +304,10 @@
 
   // The signature a possible-duplicate check matches sale lots on: same
   // symbol, same acquired/sold dates, same proceeds, same cost basis.
-  // Doesn't use quantity/share price directly (adapters don't currently
-  // carry them through to a saleLot), but proceeds + cost basis matching
-  // to the cent already implies both, short of an astronomically
-  // unlikely coincidence.
+  // Doesn't use shares/share price directly (even though every adapter
+  // now carries `shares` through, as of 2026-12-08), since proceeds +
+  // cost basis matching to the cent already implies both, short of an
+  // astronomically unlikely coincidence.
   function duplicateLotSignature(lot) {
     return [
       lot.symbol || '',
@@ -325,6 +399,7 @@
     aggregateSaleLots: aggregateSaleLots,
     splitIncomeEventBySymbolMap: splitIncomeEventBySymbolMap,
     applySymbolMap: applySymbolMap,
+    flagPriorYearSpilloverDividends: flagPriorYearSpilloverDividends,
     matchTreasuryRedemptions: matchTreasuryRedemptions,
     detectDuplicateSaleLotGroups: detectDuplicateSaleLotGroups,
     aggregateTransactions: aggregateTransactions

@@ -402,12 +402,32 @@ def fetch_chart_data_via_browser(symbol):
 
 def fetch_nasdaq_confirmed(symbol):
     """Opportunistic second source: Nasdaq's public dividends API, which
-    covers Nasdaq-listed symbols (mostly individual stocks, not most
-    ETFs/mutual funds -- confirmed by testing, not assumed) and sometimes
-    carries a real declared ex-date + payment date for the next dividend,
-    rather than an estimate. Returns None when unavailable for this
-    symbol (not an error -- most holdings won't have this), or
-    {ex_date, pay_date, amount} when it does."""
+    covers Nasdaq-*exchange*-listed symbols (confirmed by testing: it's
+    the listing exchange that gates this, not stock-vs-ETF -- AAPL/MSFT/
+    GOOG (Nasdaq-listed) get full data, while SPY/DIA/VTI/ABBV (NYSE or
+    NYSE Arca) come back "not available" even though some of those are
+    individual stocks too) and sometimes carries a real declared
+    ex-date + payment date for the next dividend, rather than an
+    estimate.
+
+    Returns None when unavailable for this symbol (not an error -- most
+    holdings won't have this), or a dict with whichever of these two
+    independent pieces Nasdaq's response actually supports:
+    - {ex_date, pay_date, amount, source_label}, for the next dividend,
+      when the top-level exDividendDate/dividendPaymentDate fields AND a
+      matching per-distribution amount (from the same payload's
+      dividends.rows table) are all present;
+    - historical_pay_dates ({ex_date: pay_date} for every row in that
+      same table whose own exOrEffDate/paymentDate both parse) -- a real
+      historical fact for each already-happened distribution, not a
+      projection, used by project_symbol's prior_year_spillover_ex_date
+      check to confirm whether a PAST Q4 distribution's pay date
+      genuinely landed in January instead of guessing from its ex-date
+      alone.
+    Either key can be present without the other (a changed top-level
+    field doesn't mean every historical row failed to parse too), so a
+    caller wanting one isn't denied it just because the other is
+    missing."""
     for asset_class in ("stocks", "etf"):
         url = f"https://api.nasdaq.com/api/quote/{symbol}/dividends?assetclass={asset_class}"
         try:
@@ -415,35 +435,56 @@ def fetch_nasdaq_confirmed(symbol):
         except Exception:
             continue
         data = payload.get("data") or {}
-        ex_date_str = data.get("exDividendDate")
-        pay_date_str = data.get("dividendPaymentDate")
-        if not ex_date_str or ex_date_str == "N/A" or not pay_date_str or pay_date_str == "N/A":
-            continue
-        try:
-            ex_date = datetime.datetime.strptime(ex_date_str, "%m/%d/%Y").date()
-            pay_date = datetime.datetime.strptime(pay_date_str, "%m/%d/%Y").date()
-        except ValueError:
-            continue
-        # "annualizedDividend" isn't the per-distribution amount -- pull
-        # the most recent actual row instead, which Nasdaq does report
-        # per-distribution.
         rows = ((data.get("dividends") or {}).get("rows")) or []
-        per_distribution_amount = None
+
+        historical_pay_dates = {}
         for row in rows:
             try:
                 row_ex_date = datetime.datetime.strptime(row["exOrEffDate"], "%m/%d/%Y").date()
+                row_pay_date = datetime.datetime.strptime(row["paymentDate"], "%m/%d/%Y").date()
             except (KeyError, ValueError):
                 continue
-            if row_ex_date == ex_date:
-                try:
-                    per_distribution_amount = float(str(row["amount"]).replace("$", "").replace(",", ""))
-                except (KeyError, ValueError):
-                    pass
-                break
-        if per_distribution_amount is None:
-            continue
-        return {"ex_date": ex_date, "pay_date": pay_date, "amount": per_distribution_amount,
-                "source_label": "Nasdaq"}
+            historical_pay_dates[row_ex_date] = row_pay_date
+
+        result = {}
+        if historical_pay_dates:
+            result["historical_pay_dates"] = historical_pay_dates
+
+        ex_date_str = data.get("exDividendDate")
+        pay_date_str = data.get("dividendPaymentDate")
+        if ex_date_str and ex_date_str != "N/A" and pay_date_str and pay_date_str != "N/A":
+            try:
+                ex_date = datetime.datetime.strptime(ex_date_str, "%m/%d/%Y").date()
+                pay_date = datetime.datetime.strptime(pay_date_str, "%m/%d/%Y").date()
+            except ValueError:
+                ex_date = None
+            if ex_date is not None:
+                # "annualizedDividend" isn't the per-distribution amount
+                # -- pull the most recent actual row instead, which
+                # Nasdaq does report per-distribution.
+                per_distribution_amount = None
+                for row in rows:
+                    try:
+                        row_ex_date = datetime.datetime.strptime(row["exOrEffDate"], "%m/%d/%Y").date()
+                    except (KeyError, ValueError):
+                        continue
+                    if row_ex_date == ex_date:
+                        try:
+                            per_distribution_amount = float(str(row["amount"]).replace("$", "").replace(",", ""))
+                        except (KeyError, ValueError):
+                            pass
+                        break
+                if per_distribution_amount is not None:
+                    result["ex_date"] = ex_date
+                    result["pay_date"] = pay_date
+                    result["amount"] = per_distribution_amount
+                    result["source_label"] = "Nasdaq"
+
+        if result:
+            return result
+        # Neither piece came out of this asset_class's response (e.g.
+        # "Dividend History for Non-Nasdaq symbols is not available") --
+        # try the other one before giving up.
     return None
 
 
@@ -497,7 +538,15 @@ def fetch_ishares_history(symbol):
     Yahoo" rather than erroring the whole run), or (events, price) in
     the same shape fetch_chart_data returns -- events is every
     distribution the page's table lists (ascending, oldest first, same
-    convention as Yahoo's own events), each {date: ex_date, amount}."""
+    convention as Yahoo's own events), each {date: ex_date, amount}, plus
+    a real pay_date when the page's own payableDate column parses (it's
+    reported for every entry seen so far, but treated as optional here
+    since only date/amount are load-bearing for the cadence/projection
+    logic -- a missing/unparseable payableDate just omits that one
+    event's pay_date rather than dropping the event or the whole fetch).
+    This real pay_date is what lets project_symbol's prior_year_spillover_
+    ex_date check tell a genuine spillover apart from an ordinary quick-
+    turnaround distribution instead of guessing from the ex-date alone."""
     if symbol not in ISHARES_FUNDS:
         return None
     portfolio_id = ISHARES_FUNDS[symbol]
@@ -517,13 +566,22 @@ def fetch_ishares_history(symbol):
         print(f"  {symbol}: iShares page didn't have the expected distribution fields -- falling back to Yahoo",
               file=sys.stderr, flush=True)
         return None
+    pay_dates = _ishares_formatted_values(text, "payableDate")
+    if not pay_dates or len(pay_dates) != len(ex_dates):
+        pay_dates = [None] * len(ex_dates)
 
     events = []
-    for date_str, amount_str in zip(ex_dates, amounts):
+    for date_str, amount_str, pay_date_str in zip(ex_dates, amounts, pay_dates):
         try:
-            events.append({"date": datetime.datetime.strptime(date_str, "%b %d, %Y").date(), "amount": float(amount_str)})
+            event = {"date": datetime.datetime.strptime(date_str, "%b %d, %Y").date(), "amount": float(amount_str)}
         except ValueError:
             continue  # a row that doesn't parse as a plain date+amount (shouldn't happen, but skip rather than fail the whole fetch)
+        if pay_date_str:
+            try:
+                event["pay_date"] = datetime.datetime.strptime(pay_date_str, "%b %d, %Y").date()
+            except ValueError:
+                pass
+        events.append(event)
     events.sort(key=lambda e: e["date"])
     if not events:
         print(f"  {symbol}: iShares page's distribution fields didn't parse into any events -- falling back to Yahoo",
@@ -569,7 +627,13 @@ def fetch_invesco_history(symbol):
     or either API call fails/doesn't parse (falls back to Yahoo rather
     than erroring the whole run), or (events, price) in the same shape
     fetch_chart_data returns -- events is every distribution the API
-    lists (ascending, oldest first), each {date: ex_date, amount}."""
+    lists (ascending, oldest first), each {date: ex_date, amount}, plus
+    a real pay_date from the row's own payDate field whenever it parses
+    (optional -- only exDate/distributionAmountPerUnit are load-bearing,
+    so a row missing/malformed payDate still keeps its event, just
+    without pay_date). See fetch_ishares_history's docstring for why
+    this real pay_date matters (project_symbol's prior_year_spillover_
+    ex_date check)."""
     if symbol not in INVESCO_FUNDS:
         return None
     cusip = INVESCO_FUNDS[symbol]
@@ -584,12 +648,17 @@ def fetch_invesco_history(symbol):
     events = []
     for row in payload.get("distributions") or []:
         try:
-            events.append({
+            event = {
                 "date": datetime.date.fromisoformat(row["exDate"]),
                 "amount": float(row["distributionAmountPerUnit"]),
-            })
+            }
         except (KeyError, ValueError, TypeError):
             continue  # a row missing exDate/amount (shouldn't happen) -- skip rather than fail the whole fetch
+        try:
+            event["pay_date"] = datetime.date.fromisoformat(row["payDate"])
+        except (KeyError, ValueError, TypeError):
+            pass
+        events.append(event)
     events.sort(key=lambda e: e["date"])
     if not events:
         print(f"  {symbol}: Invesco's distribution API returned no usable rows -- falling back to Yahoo",
@@ -644,12 +713,16 @@ def fetch_vanguard_history(symbol):
     Returns (events, price) in the same shape fetch_chart_data does --
     events is every distribution the page's `distributions.
     incomeCapitalGains` array lists (ascending, oldest first), each
-    {date: recordDate, amount}. Vanguard's own JSON doesn't use the name
-    "ex-date", but recordDate is the closest equivalent it reports (and
-    is reported for literally every entry, unlike payableDate which this
-    ignores). price is the current market price for an ETF, falling
-    back to NAV price for a mutual fund (which has no market price at
-    all, since it doesn't trade intraday)."""
+    {date: recordDate, amount}, plus a real pay_date from the row's own
+    payableDate whenever it parses. Vanguard's own JSON doesn't use the
+    name "ex-date", but recordDate is the closest equivalent it reports
+    (and is reported for literally every entry, unlike payableDate,
+    which is still read here now -- see fetch_ishares_history's
+    docstring for why this real pay_date matters: project_symbol's
+    prior_year_spillover_ex_date check uses it instead of guessing from
+    the ex-date alone). price is the current market price for an ETF,
+    falling back to NAV price for a mutual fund (which has no market
+    price at all, since it doesn't trade intraday)."""
     url = f"https://investor.vanguard.com/investment-products/etfs/profile/{symbol.lower()}"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -682,7 +755,12 @@ def fetch_vanguard_history(symbol):
             amount = float(row["share"].replace("$", "").replace(",", ""))
         except (KeyError, ValueError, AttributeError):
             continue  # a row missing recordDate/share (shouldn't happen) -- skip rather than fail the whole fetch
-        events.append({"date": event_date, "amount": amount})
+        event = {"date": event_date, "amount": amount}
+        try:
+            event["pay_date"] = datetime.datetime.strptime(row["payableDate"], "%m/%d/%Y").date()
+        except (KeyError, ValueError, AttributeError):
+            pass
+        events.append(event)
     events.sort(key=lambda e: e["date"])
     if not events:
         print(f"  {symbol}: Vanguard page's distribution data didn't parse into any events -- falling back to Yahoo",

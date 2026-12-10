@@ -127,6 +127,13 @@
     records.forEach(function (record) {
       var symbolCusipField = record['Symbol(CUSIP)'];
       if (!symbolCusipField || symbolCusipField.trim() === '') return; // blank row
+      // Defensive, by analogy with Schwab's gain/loss export (see
+      // adapter-schwab.js's parseSchwabGainLoss) actually shipping a
+      // "Total" grand-total row with this exact column populated, 2026-
+      // 12-09 -- no real Fidelity closed-lots sample has confirmed this
+      // export does the same (see this module's own top comment), but
+      // skipping it costs nothing if it never occurs.
+      if (/^total$/i.test(symbolCusipField.trim())) return;
 
       var parsed = parseSymbolCusip(symbolCusipField);
       var stCell = (record['Short-term gain/loss'] || '').trim();
@@ -151,10 +158,13 @@
       var costBasisCell = (record['Cost basis'] || '').trim();
       var costBasis = (costBasisCell === '' || costBasisCell === '-') ? null : Csv.parseMoney(costBasisCell);
 
+      var sharesCell = (record['Quantity'] || '').trim();
+
       lots.push({
         brokerage: 'fidelity',
         symbol: parsed.symbol,
         cusip: parsed.cusip,
+        shares: sharesCell === '' ? null : Math.abs(Csv.parseMoney(sharesCell)),
         dateAcquired: record['Date acquired'],
         dateSold: record['Date sold'],
         proceeds: Csv.parseMoney(record['Proceeds']),

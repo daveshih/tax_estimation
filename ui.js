@@ -431,10 +431,10 @@
     return gross - expenses;
   }
 
-  // Reuses the same bar-flow visual as "How This Adds Up" (buildFlowStepsHtml
-  // below) rather than inventing a second way to show an add/subtract
-  // breakdown — this is the answer to "where did Net Rental Income come
-  // from": every expense line that was subtracted, in one glance.
+  // Horizontal add/subtract bar list (buildFlowStepsHtml below) rather than
+  // the vertical walk charts "How This Adds Up" uses — this is the answer
+  // to "where did Net Rental Income come from": every expense line that
+  // was subtracted, in one glance, inline with the rental section itself.
   function renderRentalFlow() {
     $('rental-flow').innerHTML = buildFlowStepsHtml([
       { label: 'Gross rental income', amount: num('rentalGrossIncome'), kind: 'add' },
@@ -484,6 +484,30 @@
       ' = ' + fmtMoney(dep.annualDepreciation) + '/yr. Overridable — type a different number if yours differs.';
   }
 
+  // Sums whichever CA quarterly estimated-payment amounts (from the
+  // Estimated Tax Payments section) were actually cash-paid during calendar
+  // year 2026 -- these belong in the federal SALT "state income tax paid"
+  // figure too, same as withholding would, and reading them here (rather
+  // than asking the user to re-type the total into the Deductions field)
+  // avoids the two sections silently drifting out of sync. Q4's own
+  // statutory due date is 2027-01-15 -- a full year after Q1-Q3 -- so
+  // unless its "Date paid" field says otherwise, it's assumed paid on time
+  // in 2027 and excluded from 2026's deduction (the user, 2026-12-10:
+  // "should it actually count the Q4 payment if it wasn't made in 2026?").
+  // Paying Q4 early (recording a 2026 date) is what makes it count this
+  // year instead -- a real, if unusual, year-end tax-planning move.
+  function computeCaEstimatedPaymentsTotal() {
+    var total = 0;
+    for (var i = 1; i <= 4; i++) {
+      var amount = num('caQ' + i + 'Amount');
+      if (!amount) continue;
+      var dateEl = $('caQ' + i + 'Date');
+      var paidDate = (dateEl && dateEl.value) || TaxConfig.estimatedPayments.dueDates[i - 1];
+      if (paidDate.slice(0, 4) === '2026') total += amount;
+    }
+    return total;
+  }
+
   function buildFederalInput() {
     return {
       filingStatus: $('filingStatus').value,
@@ -504,7 +528,12 @@
         mortgageInterestSecondHome: num('mortgageInterestSecondHome'),
         propertyTax: num('propertyTax'),
         propertyTaxSecondHome: num('propertyTaxSecondHome'),
-        stateIncomeTaxPaid: num('stateIncomeTaxPaid'),
+        // Withholding/other direct payments (the field itself) + CA
+        // quarterly estimated payments (from the Estimated Tax Payments
+        // section) + any 2025 CA balance actually paid in 2026 -- a
+        // refund (a negative value in that field) is excluded here since
+        // it doesn't reduce what was paid in 2026 (see that field's note).
+        stateIncomeTaxPaid: num('stateIncomeTaxPaid') + computeCaEstimatedPaymentsTotal() + Math.max(0, num('ca2025BalanceOrRefund')),
         salesTaxDeduction: num('salesTaxDeduction'),
         charitableContributions: num('charitableContributions')
       }
@@ -755,31 +784,316 @@
     return steps.map(function (s) { return buildFlowBarHtml(s.label, s.amount, s.kind, maxMagnitude); }).join('');
   }
 
-  function buildFederalFlowHtml(result) {
-    return buildFlowStepsHtml([
-      { label: 'Ordinary income', amount: result.ordinaryIncome, kind: 'add' },
-      { label: 'LTCG / qualified divs', amount: result.ltcgIncome, kind: 'add' },
-      { label: 'Adjusted gross income', amount: result.agi, kind: 'result' },
-      { label: 'Deduction (' + (result.deduction.isItemizing ? 'itemized' : 'standard') + ')', amount: -result.deduction.amountUsed, kind: 'subtract' },
-      { label: 'Ordinary taxable income', amount: result.ordinaryTaxableIncome, kind: 'result' },
-      { label: 'LTCG taxable income', amount: result.ltcgTaxableIncome, kind: 'result' },
-      { label: 'Tax on ordinary income', amount: result.ordinaryTax, kind: 'add' },
-      { label: 'Tax on LTCG / QDI', amount: result.ltcgTax, kind: 'add' },
-      { label: 'Net Investment Income Tax', amount: result.niit, kind: 'add' },
-      { label: 'Total federal tax', amount: result.totalTax, kind: 'result' }
-    ]);
+  // Each major subtotal gets its own walk chart: x-axis is the item, bar
+  // height is the dollar amount (a bar below the zero line is being
+  // subtracted), and each bar carries its own $ label rather than a
+  // y-axis tick scale. Once a subtotal is established by its own walk, a
+  // later walk that builds on it shows it as a single "carried" bar
+  // instead of re-expanding its breakdown (the user, 2026-12-09).
+  //
+  // kind: 'add' (fresh positive input), 'subtract' (an amount being taken
+  // away -- pass it already negative), 'carry' (a subtotal established by
+  // an earlier walk, or a sub-subtotal within this one, used as an input
+  // here), 'result' (this walk's own subtotal/total, always last).
+  function walkItem(label, value, kind) {
+    return { label: label, value: value, kind: kind };
   }
 
-  function buildCaFlowHtml(result) {
-    return buildFlowStepsHtml([
-      { label: 'CA gross income', amount: result.caGrossIncome, kind: 'add' },
-      { label: 'Deduction (' + (result.deduction.isItemizing ? 'itemized' : 'standard') + ')', amount: -result.deduction.amountUsed, kind: 'subtract' },
-      { label: 'CA taxable income', amount: result.caTaxableIncome, kind: 'result' },
-      { label: 'Bracket tax', amount: result.bracketTax, kind: 'add' },
-      { label: 'Exemption credit', amount: -result.exemptionCredit, kind: 'subtract' },
-      { label: 'Mental Health Services Tax', amount: result.mentalHealthSurcharge, kind: 'add' },
-      { label: 'Total CA tax', amount: result.totalTax, kind: 'result' }
-    ]);
+  var WALK_COLORS = { add: '#0a7d2c', subtract: '#c62828', carry: '#93b4ec', checkpoint: '#93b4ec', choice: '#93b4ec', result: '#2563eb' };
+
+  // A floating "bridge" chart: 'add'/'subtract'/'carry' bars start at the
+  // running total so far and end at the running total plus their own
+  // (signed) value -- each one literally starts at the height the
+  // previous bar ended at (the user, 2026-12-09). 'checkpoint'/'result'
+  // bars are grounded from zero instead: a restated or final total, not a
+  // further delta on the running sum -- e.g. the standard-vs-itemized
+  // deduction comparison, where neither candidate is additive with the
+  // other. Because a (sub)total's own value is exactly the running sum of
+  // everything before it, the last floating bar's end and the (sub)total
+  // bar's own top land on the same pixel automatically (same user note).
+  function buildWalkChartSvg(items) {
+    var bandWidth = 92, barWidth = 60;
+    var fontSize = 10;
+    var plotHeight = 150;
+
+    var running = 0;
+    var bars = items.map(function (it) {
+      var from, to;
+      if (it.kind === 'checkpoint' || it.kind === 'result') {
+        // A full restatement of an independently-known total (itemized
+        // total, standard deduction) -- not a further delta on the
+        // running sum, so it's grounded from zero rather than floating.
+        from = 0;
+        to = it.value;
+      } else if (it.kind === 'choice') {
+        // An either/or CANDIDATE delta (e.g. state income tax vs. sales
+        // tax) -- if chosen, it would add to the running total right
+        // here, so it floats from the current running total same as an
+        // 'add' would. But only one candidate is actually used, so
+        // (unlike 'add') it doesn't itself advance `running` -- every
+        // bar in the same choice group floats from the same base, and
+        // the bar that follows (picking the winner) is the one that
+        // actually continues the bridge (the user, 2026-12-09).
+        from = running;
+        to = running + it.value;
+      } else {
+        from = running;
+        to = running + it.value;
+        running = to;
+      }
+      return { item: it, from: from, to: to };
+    });
+
+    // Consecutive "checkpoint"/"choice" bars are either/or candidates --
+    // e.g. standard vs. itemized, or state income tax vs. sales tax --
+    // where only the larger is actually used. Box each such run together
+    // so that's visible at a glance (the user, 2026-12-09).
+    function isEitherOr(kind) { return kind === 'checkpoint' || kind === 'choice'; }
+    var checkpointGroups = [];
+    for (var gi = 0; gi < bars.length; gi++) {
+      if (!isEitherOr(bars[gi].item.kind)) continue;
+      var groupStart = gi;
+      while (gi < bars.length && isEitherOr(bars[gi].item.kind)) gi++;
+      if (gi - groupStart >= 2) checkpointGroups.push({ start: groupStart, end: gi - 1 });
+      gi--;
+    }
+
+    // Margins sized to this chart's own longest label -- a rotated label
+    // long enough (or close enough to the left/right edge) can run well
+    // past a fixed margin, overlapping the next walk chart's own title
+    // below it (the user, 2026-12-09). A checkpoint group's box and
+    // caption need extra headroom above the bars too.
+    var maxLabelLen = 1;
+    items.forEach(function (it) { maxLabelLen = Math.max(maxLabelLen, it.label.length); });
+    var estLabelWidth = maxLabelLen * fontSize * 0.55;
+    var rotRad = 35 * Math.PI / 180;
+    var topMargin = 20 + (checkpointGroups.length > 0 ? 36 : 0);
+    var bottomMargin = 16 + estLabelWidth * Math.sin(rotRad) + 14;
+    var leftMargin = Math.max(40, estLabelWidth * Math.cos(rotRad) - (bandWidth - barWidth) / 2 + 10);
+    var rightMargin = leftMargin;
+
+    var width = leftMargin + rightMargin + items.length * bandWidth;
+    var height = topMargin + plotHeight + bottomMargin;
+
+    var domainMax = 0, domainMin = 0;
+    bars.forEach(function (b) {
+      domainMax = Math.max(domainMax, b.from, b.to);
+      domainMin = Math.min(domainMin, b.from, b.to);
+    });
+    var pxPerDollar = plotHeight / ((domainMax - domainMin) || 1);
+
+    function toY(v) { return topMargin + (domainMax - v) * pxPerDollar; }
+    var zeroY = toY(0);
+    var labelRowY = topMargin + plotHeight + 16;
+
+    var svg = '<svg viewBox="0 0 ' + width + ' ' + height + '" width="' + width + '" height="' + height +
+      '" style="max-width:' + width + 'px;width:100%;height:auto;display:block;overflow:visible" xmlns="http://www.w3.org/2000/svg" font-family="sans-serif" font-size="' + fontSize + '">';
+    svg += '<line x1="' + leftMargin + '" y1="' + zeroY + '" x2="' + (width - rightMargin) + '" y2="' + zeroY + '" stroke="#999" stroke-width="1"/>';
+
+    bars.forEach(function (b, i) {
+      var it = b.item;
+      var x = leftMargin + i * bandWidth + (bandWidth - barWidth) / 2;
+      var rising = b.to >= b.from;
+      var yTop = toY(Math.max(b.from, b.to));
+      var yBottom = toY(Math.min(b.from, b.to));
+      var barHeight = Math.max(yBottom - yTop, b.from === b.to ? 2 : 0);
+      if (b.from === b.to) yTop = toY(b.to) - 1;
+      var color = WALK_COLORS[it.kind] || WALK_COLORS.add;
+      var labelY = rising ? (yTop - 6) : (yTop + barHeight + 12);
+      var bold = it.kind === 'result';
+
+      svg += '<rect x="' + x + '" y="' + yTop + '" width="' + barWidth + '" height="' + barHeight + '" fill="' + color + '" rx="2"></rect>';
+      svg += '<text x="' + (x + barWidth / 2) + '" y="' + labelY + '" text-anchor="middle" fill="#1a1a1a"' +
+        (bold ? ' font-weight="700"' : '') + '>' + fmtMoney(it.value) + '</text>';
+      svg += '<text x="' + (x + barWidth / 2 + 4) + '" y="' + labelRowY + '" text-anchor="end" fill="' + (bold ? '#1a1a1a' : '#666') + '"' +
+        (bold ? ' font-weight="700"' : '') + ' transform="rotate(-35 ' + (x + barWidth / 2 + 4) + ' ' + labelRowY + ')">' + escapeHtml(it.label) + '</text>';
+    });
+
+    checkpointGroups.forEach(function (g) {
+      var boxLeft = leftMargin + g.start * bandWidth + 6;
+      var boxRight = leftMargin + (g.end + 1) * bandWidth - 6;
+      var minYTop = Infinity, maxYBottom = -Infinity;
+      for (var k = g.start; k <= g.end; k++) {
+        minYTop = Math.min(minYTop, toY(Math.max(bars[k].from, bars[k].to)));
+        maxYBottom = Math.max(maxYBottom, toY(Math.min(bars[k].from, bars[k].to)));
+      }
+      var boxTop = minYTop - 28;
+      var boxBottom = maxYBottom + 6;
+      svg += '<rect x="' + boxLeft + '" y="' + boxTop + '" width="' + (boxRight - boxLeft) + '" height="' + (boxBottom - boxTop) +
+        '" fill="none" stroke="#2563eb" stroke-width="1.25" stroke-dasharray="4,3" rx="6"></rect>';
+      svg += '<text x="' + ((boxLeft + boxRight) / 2) + '" y="' + (boxTop - 5) + '" text-anchor="middle" fill="#2563eb" font-style="italic" font-size="9">larger of these used</text>';
+    });
+
+    svg += '</svg>';
+    return svg;
+  }
+
+  function buildWalkChartHtml(title, items) {
+    return '<div class="walk-chart-block"><h5>' + escapeHtml(title) + '</h5>' + buildWalkChartSvg(items) + '</div>';
+  }
+
+  function computeFederalItemizedWalk(itemizedInputs) {
+    var inputs = itemizedInputs || {};
+    var mortgageInterest = (inputs.mortgageInterest || 0) + (inputs.mortgageInterestSecondHome || 0);
+    var propertyTax = (inputs.propertyTax || 0) + (inputs.propertyTaxSecondHome || 0);
+    var incomeOrSalesTax = Math.max(inputs.stateIncomeTaxPaid || 0, inputs.salesTaxDeduction || 0);
+    var saltBeforeCap = propertyTax + incomeOrSalesTax;
+    var saltDeductible = Math.min(saltBeforeCap, TaxConfig.federal.saltCap);
+    var charitable = inputs.charitableContributions || 0;
+    return {
+      mortgageInterest: mortgageInterest,
+      propertyTax: propertyTax,
+      incomeOrSalesTax: incomeOrSalesTax,
+      lostToSaltCap: saltBeforeCap - saltDeductible,
+      charitable: charitable,
+      itemizedTotal: mortgageInterest + saltDeductible + charitable
+    };
+  }
+
+  // Shared by both federal and CA (computeNetRentalIncome() is computed
+  // once and fed identically into both federalInput.netRentalIncome and
+  // caInput.netRentalIncome) -- one walk here, then each of those two
+  // walks carries it in as a single bar rather than re-expanding it.
+  function buildRentalIncomeWalkItems() {
+    return [
+      walkItem('Gross rental income', num('rentalGrossIncome'), 'add'),
+      walkItem('Mortgage interest', -num('rentalMortgageInterest'), 'subtract'),
+      walkItem('Insurance', -num('rentalInsurance'), 'subtract'),
+      walkItem('HOA dues', -num('rentalHoa'), 'subtract'),
+      walkItem('Property tax', -num('rentalPropertyTax'), 'subtract'),
+      walkItem('Repairs & maintenance', -num('rentalRepairs'), 'subtract'),
+      walkItem('Property management', -num('rentalPropertyManagement'), 'subtract'),
+      walkItem('Depreciation', -num('rentalDepreciation'), 'subtract'),
+      walkItem('Net rental income', computeNetRentalIncome(), 'result')
+    ];
+  }
+
+  function buildOrdinaryIncomeWalkItems(federalInput, federalResult) {
+    var cg = federalResult.capitalGains;
+    return [
+      walkItem('W-2 wages', federalInput.wages || 0, 'add'),
+      walkItem('Roth conversion', federalInput.rothConversionAmount || 0, 'add'),
+      walkItem('Non-qualified dividends', federalInput.nonQualifiedDividends || 0, 'add'),
+      walkItem('Taxable interest', federalInput.taxableInterest || 0, 'add'),
+      walkItem('Net rental income', federalInput.netRentalIncome || 0, 'carry'),
+      walkItem('Other ordinary income', federalInput.otherOrdinaryIncome || 0, 'add'),
+      walkItem('Net ST/LT gain at ordinary rates', cg.ordinaryRateGain, 'add'),
+      walkItem('Capital loss offset', -cg.ordinaryIncomeOffset, 'subtract'),
+      walkItem('Ordinary income', federalResult.ordinaryIncome, 'result')
+    ];
+  }
+
+  function buildLtcgIncomeWalkItems(federalInput, federalResult) {
+    var cg = federalResult.capitalGains;
+    return [
+      walkItem('Qualified dividends', federalInput.qualifiedDividends || 0, 'add'),
+      walkItem('Capital gain distributions', federalInput.capitalGainDistributions || 0, 'add'),
+      walkItem('Net LT capital gain at LTCG rates', cg.ltcgRateGain, 'add'),
+      walkItem('LTCG / qualified dividend income', federalResult.ltcgIncome, 'result')
+    ];
+  }
+
+  function buildAgiWalkItems(federalResult) {
+    return [
+      walkItem('Ordinary income', federalResult.ordinaryIncome, 'carry'),
+      walkItem('LTCG / qualified dividend income', federalResult.ltcgIncome, 'carry'),
+      walkItem('Adjusted gross income', federalResult.agi, 'result')
+    ];
+  }
+
+  function buildFederalDeductionWalkItems(federalInput, federalResult) {
+    var inputs = federalInput.itemizedDeductionInputs || {};
+    var w = computeFederalItemizedWalk(inputs);
+    var standard = TaxConfig.federal.standardDeduction[federalInput.filingStatus];
+    return [
+      walkItem('Mortgage interest', w.mortgageInterest, 'add'),
+      walkItem('Property tax', w.propertyTax, 'add'),
+      walkItem('State income tax paid', inputs.stateIncomeTaxPaid || 0, 'choice'),
+      walkItem('Sales tax deduction (est.)', inputs.salesTaxDeduction || 0, 'choice'),
+      walkItem('State/local tax used', w.incomeOrSalesTax, 'add'),
+      walkItem('Lost to SALT cap', -w.lostToSaltCap, 'subtract'),
+      walkItem('Charitable contributions', w.charitable, 'add'),
+      walkItem('Itemized deduction', w.itemizedTotal, 'checkpoint'),
+      walkItem('Standard deduction', standard, 'checkpoint'),
+      walkItem('Deduction used', federalResult.deduction.amountUsed, 'result')
+    ];
+  }
+
+  function buildOrdinaryTaxableIncomeWalkItems(federalResult) {
+    return [
+      walkItem('Ordinary income', federalResult.ordinaryIncome, 'carry'),
+      walkItem('Deduction used', -federalResult.deduction.amountUsed, 'subtract'),
+      walkItem('Ordinary taxable income', federalResult.ordinaryTaxableIncome, 'result')
+    ];
+  }
+
+  function buildLtcgTaxableIncomeWalkItems(federalResult) {
+    var leftoverDeduction = Math.max(0, federalResult.deduction.amountUsed - federalResult.ordinaryIncome);
+    return [
+      walkItem('LTCG / qualified dividend income', federalResult.ltcgIncome, 'carry'),
+      walkItem('Leftover deduction (unused against ordinary income)', -leftoverDeduction, 'subtract'),
+      walkItem('LTCG taxable income', federalResult.ltcgTaxableIncome, 'result')
+    ];
+  }
+
+  function buildFederalTotalTaxWalkItems(federalResult) {
+    return [
+      walkItem('Tax on ordinary income', federalResult.ordinaryTax, 'add'),
+      walkItem('Tax on LTCG / QDI', federalResult.ltcgTax, 'add'),
+      walkItem('Net Investment Income Tax', federalResult.niit, 'add'),
+      walkItem('Total federal tax', federalResult.totalTax, 'result')
+    ];
+  }
+
+  function buildCaGrossIncomeWalkItems(caInput, caResult) {
+    var cg = caResult.capitalGains;
+    return [
+      walkItem('W-2 wages', caInput.wages || 0, 'add'),
+      walkItem('Roth conversion', caInput.rothConversionAmount || 0, 'add'),
+      walkItem('Qualified dividends', caInput.qualifiedDividends || 0, 'add'),
+      walkItem('Non-qualified dividends', caInput.nonQualifiedDividends || 0, 'add'),
+      walkItem('Taxable interest', caInput.taxableInterest || 0, 'add'),
+      walkItem('Out-of-state muni/PAB interest', caInput.caTaxableOutOfStateMuniAndPAB || 0, 'add'),
+      walkItem('Net rental income', caInput.netRentalIncome || 0, 'carry'),
+      walkItem('Other ordinary income', caInput.otherOrdinaryIncome || 0, 'add'),
+      walkItem('Capital gain distributions', caInput.capitalGainDistributions || 0, 'add'),
+      walkItem('Net capital gain', cg.netGain, 'add'),
+      walkItem('Capital loss offset', -cg.ordinaryIncomeOffset, 'subtract'),
+      walkItem('CA gross income', caResult.caGrossIncome, 'result')
+    ];
+  }
+
+  function buildCaDeductionWalkItems(caInput, caResult) {
+    var inputs = caInput.itemizedDeductionInputs || {};
+    var mortgageInterest = (inputs.mortgageInterest || 0) + (inputs.mortgageInterestSecondHome || 0);
+    var propertyTax = (inputs.propertyTax || 0) + (inputs.propertyTaxSecondHome || 0);
+    var charitable = inputs.charitableContributions || 0;
+    var standard = TaxConfig.ca.standardDeduction[caInput.filingStatus];
+    return [
+      walkItem('Mortgage interest', mortgageInterest, 'add'),
+      walkItem('Property tax', propertyTax, 'add'),
+      walkItem('Charitable contributions', charitable, 'add'),
+      walkItem('Itemized deduction', mortgageInterest + propertyTax + charitable, 'checkpoint'),
+      walkItem('Standard deduction', standard, 'checkpoint'),
+      walkItem('Deduction used', caResult.deduction.amountUsed, 'result')
+    ];
+  }
+
+  function buildCaTaxableIncomeWalkItems(caResult) {
+    return [
+      walkItem('CA gross income', caResult.caGrossIncome, 'carry'),
+      walkItem('Deduction used', -caResult.deduction.amountUsed, 'subtract'),
+      walkItem('CA taxable income', caResult.caTaxableIncome, 'result')
+    ];
+  }
+
+  function buildCaTotalTaxWalkItems(caResult) {
+    return [
+      walkItem('Bracket tax', caResult.bracketTax, 'add'),
+      walkItem('Exemption credit', -caResult.exemptionCredit, 'subtract'),
+      walkItem('Mental Health Services Tax', caResult.mentalHealthSurcharge, 'add'),
+      walkItem('Total CA tax', caResult.totalTax, 'result')
+    ];
   }
 
   function buildTaxFlowNarrative(federalResult, caResult) {
@@ -820,33 +1134,65 @@
     return '<p>' + p1 + '</p><p>' + p2 + '</p><p>' + p3 + '</p><p>' + p4 + '</p><p>' + p5 + '</p>';
   }
 
-  function renderTaxFlow(federalResult, caResult) {
+  function renderTaxFlow(federalInput, federalResult, caInput, caResult) {
     $('tax-flow-narrative').innerHTML = buildTaxFlowNarrative(federalResult, caResult);
 
     var combinedTotal = federalResult.totalTax + caResult.totalTax;
-    var html = '<h4>Federal</h4>' + buildFederalFlowHtml(federalResult) +
-      '<h4>California</h4>' + buildCaFlowHtml(caResult) +
-      '<h4>Combined</h4>' + buildFlowBarHtml('Combined federal + CA tax', combinedTotal, 'result', Math.max(1, combinedTotal, federalResult.totalTax, caResult.totalTax));
+    var combinedItems = [
+      walkItem('Total federal tax', federalResult.totalTax, 'carry'),
+      walkItem('Total CA tax', caResult.totalTax, 'carry'),
+      walkItem('Combined federal + CA tax', combinedTotal, 'result')
+    ];
+
+    var html = '<h4>Rental</h4>' +
+      buildWalkChartHtml('Net rental income', buildRentalIncomeWalkItems()) +
+      '<h4>Federal</h4>' +
+      buildWalkChartHtml('Ordinary income', buildOrdinaryIncomeWalkItems(federalInput, federalResult)) +
+      buildWalkChartHtml('LTCG / qualified dividend income', buildLtcgIncomeWalkItems(federalInput, federalResult)) +
+      buildWalkChartHtml('Adjusted gross income (AGI)', buildAgiWalkItems(federalResult)) +
+      buildWalkChartHtml('Deduction used', buildFederalDeductionWalkItems(federalInput, federalResult)) +
+      buildWalkChartHtml('Ordinary taxable income', buildOrdinaryTaxableIncomeWalkItems(federalResult)) +
+      buildWalkChartHtml('LTCG taxable income', buildLtcgTaxableIncomeWalkItems(federalResult)) +
+      buildWalkChartHtml('Total federal tax', buildFederalTotalTaxWalkItems(federalResult)) +
+      '<h4>California</h4>' +
+      buildWalkChartHtml('CA gross income', buildCaGrossIncomeWalkItems(caInput, caResult)) +
+      buildWalkChartHtml('Deduction used', buildCaDeductionWalkItems(caInput, caResult)) +
+      buildWalkChartHtml('CA taxable income', buildCaTaxableIncomeWalkItems(caResult)) +
+      buildWalkChartHtml('Total CA tax', buildCaTotalTaxWalkItems(caResult)) +
+      '<h4>Combined</h4>' +
+      buildWalkChartHtml('Combined federal + CA tax', combinedItems);
     $('tax-flow-chart').innerHTML = html;
   }
 
   // Walks a bracket table the same way federal.js's computeStackedBracketTax
   // does, but keeps the per-bracket amount/tax instead of only the total —
-  // that's display-only detail the engine itself has no need for.
+  // that's display-only detail the engine itself has no need for. Also
+  // tracks, per bracket, how much of baseIncome (constant throughout --
+  // not the running `floor`, which also accumulates stackedAmount as it's
+  // allocated) falls inside that bracket's own [prevCeiling, upTo) range --
+  // e.g. for the LTCG table (baseIncome = ordinaryTaxableIncome), this is
+  // how much of each LTCG bracket's room was already used up by ordinary
+  // income stacked beneath it, before any LTCG dollar is even counted
+  // (the user, 2026-12-09). Always 0 wherever baseIncome is 0 (the
+  // ordinary/CA tables, which don't stack on anything).
   function bracketBreakdown(baseIncome, stackedAmount, brackets) {
     var segments = [];
     var remaining = Math.max(0, stackedAmount);
-    var floor = Math.max(0, baseIncome);
+    var base = Math.max(0, baseIncome);
+    var floor = base;
+    var prevCeiling = 0;
 
     for (var i = 0; i < brackets.length; i++) {
       var bracket = brackets[i];
-      if (floor >= bracket.upTo) continue;
-
-      var roomInBracket = bracket.upTo - floor;
-      var amountHere = Math.max(0, Math.min(remaining, roomInBracket));
-      segments.push({ rate: bracket.rate, upTo: bracket.upTo, amount: amountHere, tax: amountHere * bracket.rate });
-      remaining -= amountHere;
-      floor += amountHere;
+      if (floor < bracket.upTo) {
+        var roomInBracket = bracket.upTo - floor;
+        var amountHere = Math.max(0, Math.min(remaining, roomInBracket));
+        var baseAmount = Math.max(0, Math.min(base, bracket.upTo) - prevCeiling);
+        segments.push({ rate: bracket.rate, upTo: bracket.upTo, amount: amountHere, tax: amountHere * bracket.rate, baseAmount: baseAmount });
+        remaining -= amountHere;
+        floor += amountHere;
+      }
+      prevCeiling = bracket.upTo;
     }
 
     return segments;
@@ -857,7 +1203,8 @@
     segments.forEach(function (seg) {
       html += '<tr><td>' + (seg.rate * 100).toFixed(1) + '%</td><td>' +
         (seg.upTo === Infinity ? 'and up' : fmtMoney(seg.upTo)) + '</td><td class="num">' +
-        fmtMoney(seg.amount) + '</td><td class="num">' + fmtMoney(seg.tax) + '</td></tr>';
+        fmtMoney(seg.amount) + (seg.baseAmount > 0 ? explainNote(fmtMoney(seg.baseAmount) + ' of this bracket already used by ordinary income stacked below it') : '') +
+        '</td><td class="num">' + fmtMoney(seg.tax) + '</td></tr>';
     });
     html += '</tbody></table>';
 
@@ -906,30 +1253,75 @@
       ' = ' + fmtPct(comparison.combinedEffectiveRate) + '.';
   }
 
-  function explainDeductionBuffer(baseline) {
-    return 'Your deduction (' + fmtMoney(baseline.deduction.amountUsed) + ') exceeds your ordinary income before any conversion (' +
+  // label describes which scenario baseline came from -- "$0-conversion"
+  // for the before-any-conversion headroom table, "post-conversion" for
+  // the after-this-conversion one (see renderRothPanel) -- same wording,
+  // different starting point.
+  function explainDeductionBuffer(baseline, label) {
+    return 'Your deduction (' + fmtMoney(baseline.deduction.amountUsed) + ') exceeds your ' + label + ' ordinary income (' +
       fmtMoney(baseline.ordinaryIncome) + ') by ' + fmtMoney(Math.max(0, baseline.deduction.amountUsed - baseline.ordinaryIncome)) +
       ' — conversion dollars fill this gap before any bracket tax applies.';
   }
 
-  function explainRoomToNextOrdinaryBracket(baseline, headroom, filingStatus) {
-    if (headroom.roomToNextOrdinaryBracket === Infinity) return 'Your $0-conversion ordinary taxable income (' + fmtMoney(baseline.ordinaryTaxableIncome) + ') is already in the top bracket.';
+  function explainRoomToNextOrdinaryBracket(baseline, headroom, filingStatus, label) {
+    if (headroom.roomToNextOrdinaryBracket === Infinity) return 'Your ' + label + ' ordinary taxable income (' + fmtMoney(baseline.ordinaryTaxableIncome) + ') is already in the top bracket.';
     var ceiling = baseline.ordinaryTaxableIncome + headroom.roomToNextOrdinaryBracket;
-    return 'Your $0-conversion ordinary taxable income (' + fmtMoney(baseline.ordinaryTaxableIncome) + ') vs. the next bracket\'s ceiling (' +
+    return 'Your ' + label + ' ordinary taxable income (' + fmtMoney(baseline.ordinaryTaxableIncome) + ') vs. the next bracket\'s ceiling (' +
       fmtMoney(ceiling) + ') = ' + fmtMoney(headroom.roomToNextOrdinaryBracket) + ' of room.';
   }
 
-  function explainRoomToLtcgNextTier(baseline, headroom, filingStatus) {
+  function explainRoomToLtcgNextTier(baseline, headroom, filingStatus, label) {
     var zeroCeiling = TaxConfig.federal.ltcgBrackets[filingStatus][0].upTo;
     var stackTop = baseline.ordinaryTaxableIncome + baseline.ltcgTaxableIncome;
-    return 'Your $0-conversion ordinary + LTCG taxable income stack (' + fmtMoney(stackTop) + ') vs. the 0% LTCG ceiling (' +
+    return 'Your ' + label + ' ordinary + LTCG taxable income stack (' + fmtMoney(stackTop) + ') vs. the 0% LTCG ceiling (' +
       fmtMoney(zeroCeiling) + ') = ' + fmtMoney(headroom.roomToLtcgNextTier) + ' of room.';
   }
 
-  function explainRoomToNiitThreshold(baseline, headroom, filingStatus) {
+  function explainRoomToNiitThreshold(baseline, headroom, filingStatus, label) {
     var threshold = TaxConfig.federal.niit.threshold[filingStatus];
-    return 'Your $0-conversion AGI (' + fmtMoney(baseline.agi) + ') vs. the NIIT threshold for ' + (filingStatus === 'mfj' ? 'MFJ' : 'Single') +
+    return 'Your ' + label + ' AGI (' + fmtMoney(baseline.agi) + ') vs. the NIIT threshold for ' + (filingStatus === 'mfj' ? 'MFJ' : 'Single') +
       ' (' + fmtMoney(threshold) + ') = ' + fmtMoney(headroom.roomToNiitThreshold) + ' of room.';
+  }
+
+  function buildHeadroomTableHtml(heading, baseline, headroom, filingStatus, label, nextLtcgRate) {
+    var html = '<h4>' + heading + '</h4><table><tbody>';
+    html += row('Unused deduction buffer' + explainNote(explainDeductionBuffer(baseline, label)), fmtMoney(headroom.deductionBuffer));
+    html += row('Room to next ordinary bracket' + explainNote(explainRoomToNextOrdinaryBracket(baseline, headroom, filingStatus, label)),
+      headroom.roomToNextOrdinaryBracket === Infinity ? 'Already in the top bracket' : fmtMoney(headroom.roomToNextOrdinaryBracket));
+    html += row('Room to LTCG ' + fmtPct(nextLtcgRate) + ' tier' + explainNote(explainRoomToLtcgNextTier(baseline, headroom, filingStatus, label)), fmtMoney(headroom.roomToLtcgNextTier));
+    html += row('Room to NIIT threshold' + explainNote(explainRoomToNiitThreshold(baseline, headroom, filingStatus, label)), fmtMoney(headroom.roomToNiitThreshold));
+    html += '</tbody></table>';
+    return html;
+  }
+
+  function explainRoomInFederalBracket(room) {
+    if (room.roomInFederalBracket === Infinity) return 'Your ordinary taxable income (' + fmtMoney(room.federalOrdinaryTaxableIncome) + '), with this conversion included, is already in the top federal bracket.';
+    return 'Your ordinary taxable income (' + fmtMoney(room.federalOrdinaryTaxableIncome) + '), with this conversion included, vs. this bracket\'s ceiling (' +
+      fmtMoney(room.federalBracketCeiling) + ') = ' + fmtMoney(room.roomInFederalBracket) + ' of room.';
+  }
+
+  function explainRoomInCaBracket(room) {
+    if (room.roomInCaBracket === Infinity) return 'Your CA taxable income (' + fmtMoney(room.caTaxableIncome) + '), with this conversion included, is already in the top CA bracket.';
+    return 'Your CA taxable income (' + fmtMoney(room.caTaxableIncome) + '), with this conversion included, vs. this bracket\'s ceiling (' +
+      fmtMoney(room.caBracketCeiling) + ') = ' + fmtMoney(room.roomInCaBracket) + ' of room.';
+  }
+
+  function explainRoomInLtcgBracket(room) {
+    if (room.roomInLtcgBracket === Infinity) return 'Your ordinary + LTCG taxable income stack (' + fmtMoney(room.ltcgStackTop) + '), with this conversion included, is already in the top LTCG tier.';
+    return 'Your ordinary + LTCG taxable income stack (' + fmtMoney(room.ltcgStackTop) + '), with this conversion included, vs. this tier\'s ceiling (' +
+      fmtMoney(room.ltcgBracketCeiling) + ') = ' + fmtMoney(room.roomInLtcgBracket) + ' of room.';
+  }
+
+  function buildRoomInCurrentBracketsTableHtml(room) {
+    var html = '<h4>Room left in your current brackets (on top of this conversion)</h4><table><tbody>';
+    html += row('Federal ' + fmtPct(room.federalBracketRate) + ' bracket' + explainNote(explainRoomInFederalBracket(room)),
+      room.roomInFederalBracket === Infinity ? 'Already in the top bracket' : fmtMoney(room.roomInFederalBracket));
+    html += row('CA ' + fmtPct(room.caBracketRate) + ' bracket' + explainNote(explainRoomInCaBracket(room)),
+      room.roomInCaBracket === Infinity ? 'Already in the top bracket' : fmtMoney(room.roomInCaBracket));
+    html += row('LTCG ' + fmtPct(room.ltcgBracketRate) + ' tier' + explainNote(explainRoomInLtcgBracket(room)),
+      room.roomInLtcgBracket === Infinity ? 'Already in the top tier' : fmtMoney(room.roomInLtcgBracket));
+    html += '</tbody></table>';
+    return html;
   }
 
   function renderRothPanel(federalInput, caInput) {
@@ -947,13 +1339,14 @@
 
     var nextLtcgRate = TaxConfig.federal.ltcgBrackets[federalInput.filingStatus][1].rate;
 
-    html += '<h4>Headroom before any conversion</h4><table><tbody>';
-    html += row('Unused deduction buffer' + explainNote(explainDeductionBuffer(baseline)), fmtMoney(headroom.deductionBuffer));
-    html += row('Room to next ordinary bracket' + explainNote(explainRoomToNextOrdinaryBracket(baseline, headroom, federalInput.filingStatus)),
-      headroom.roomToNextOrdinaryBracket === Infinity ? 'Already in the top bracket' : fmtMoney(headroom.roomToNextOrdinaryBracket));
-    html += row('Room to LTCG ' + fmtPct(nextLtcgRate) + ' tier' + explainNote(explainRoomToLtcgNextTier(baseline, headroom, federalInput.filingStatus)), fmtMoney(headroom.roomToLtcgNextTier));
-    html += row('Room to NIIT threshold' + explainNote(explainRoomToNiitThreshold(baseline, headroom, federalInput.filingStatus)), fmtMoney(headroom.roomToNiitThreshold));
-    html += '</tbody></table>';
+    html += buildHeadroomTableHtml('Headroom before any conversion', baseline, headroom, federalInput.filingStatus, '$0-conversion', nextLtcgRate);
+
+    // Room left in each of the three brackets that actually matter
+    // (federal ordinary, CA, LTCG/qualified dividends) on top of the
+    // conversion amount actually entered, not the $0 baseline above (the
+    // user, 2026-12-09).
+    var room = RothConversion.computeConversionRoomInCurrentBrackets(federalInput, caInput);
+    html += buildRoomInCurrentBracketsTableHtml(room);
 
     $('roth-analysis').innerHTML = html;
   }
@@ -1209,6 +1602,7 @@
     // entry (removed), and is what renderHoldingsTable() sorts by so a
     // removed row renders back in its own spot instead of at the bottom.
     tr._rowOrder = isRemoved ? removedEntry.rowOrder : (holding._rowOrder !== undefined ? holding._rowOrder : nextUndoId++);
+    tr.setAttribute('data-row-order', String(tr._rowOrder)); // see preserveScrollAcrossRerender
 
     var symbolTd = document.createElement('td');
     var symbolInput = document.createElement('input');
@@ -1696,11 +2090,87 @@
   function buildSourcePointer(record) {
     var label = sourcePointerLabel(record);
     if (!label) return document.createTextNode('—');
-    var span = document.createElement('span');
-    span.className = 'source-pointer';
-    span.textContent = label;
-    span.title = record.sourceRawLine || '(original line unavailable)';
-    return span;
+    var link = document.createElement('a');
+    link.className = 'source-link';
+    link.href = '#';
+    link.textContent = 'Source';
+    link.title = record.sourceRawLine || '(original line unavailable)';
+    link.addEventListener('click', function (e) {
+      e.preventDefault();
+      openSourceModal(record);
+    });
+    return link;
+  }
+
+  // The larger view behind a "Source" link -- the full text of the file
+  // the record was imported from (looked up by sourceFileKey in
+  // state.imports.importedFiles, same fileMeta.rawText tagRecordsWithSource
+  // already cached sourceRawLine from), one line per row with its 1-based
+  // line number, scrolled to and highlighting the one line the record
+  // actually came from. Same overlay/box pattern as openCustomSplitModal.
+  function openSourceModal(record) {
+    var fileMeta = state.imports.importedFiles.filter(function (f) { return f.key === record.sourceFileKey; })[0];
+
+    var overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+
+    var box = document.createElement('div');
+    box.className = 'modal-box source-modal-box';
+
+    var header = document.createElement('div');
+    header.className = 'source-modal-header';
+    var title = document.createElement('h3');
+    title.textContent = (fileMeta && fileMeta.filename) || record.sourceFile || 'Source file';
+    var closeBtn = document.createElement('button');
+    closeBtn.className = 'small';
+    closeBtn.textContent = 'Close';
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+    box.appendChild(header);
+
+    var body = document.createElement('div');
+    body.className = 'source-modal-body';
+    var highlightedLine = null;
+
+    if (fileMeta && fileMeta.rawText !== undefined) {
+      Csv.splitRawLines(fileMeta.rawText).forEach(function (lineText, i) {
+        var lineRow = document.createElement('div');
+        lineRow.className = 'source-line';
+        if (i === record.sourceRowIndex) {
+          lineRow.className += ' source-line-highlight';
+          highlightedLine = lineRow;
+        }
+        var num = document.createElement('span');
+        num.className = 'source-line-num';
+        num.textContent = String(i + 1);
+        var text = document.createElement('span');
+        text.className = 'source-line-text';
+        text.textContent = lineText;
+        lineRow.appendChild(num);
+        lineRow.appendChild(text);
+        body.appendChild(lineRow);
+      });
+    } else {
+      var note = document.createElement('p');
+      note.className = 'empty-note';
+      note.textContent = 'The original file contents are no longer available.';
+      body.appendChild(note);
+    }
+    box.appendChild(body);
+
+    function close() {
+      document.removeEventListener('keydown', onKeydown);
+      overlay.remove();
+    }
+    function onKeydown(e) { if (e.key === 'Escape') close(); }
+    closeBtn.addEventListener('click', close);
+    overlay.addEventListener('click', function (e) { if (e.target === overlay) close(); });
+    document.addEventListener('keydown', onKeydown);
+
+    overlay.appendChild(box);
+    document.body.appendChild(overlay);
+
+    if (highlightedLine) highlightedLine.scrollIntoView({ block: 'center' });
   }
 
   // Transaction Detail's "Brokerage" column (see BROKERAGE_LABELS below) --
@@ -1719,6 +2189,80 @@
   // 'unknown' bucket, consistently, rather than one group per undefined.
   function recordFileKey(record) {
     return record.sourceFileKey || 'unknown';
+  }
+
+  // ---------- scroll-position preservation across applyImports() ----------
+  //
+  // applyImports() rebuilds every Transaction Detail row (and several
+  // sections above it -- Warnings, Needs Attention, the dividend/capital-
+  // gains charts) from scratch on every call, triggered by editing or
+  // resolving something deep in the page (a Remove/Revert/Undo button, a
+  // Resolve button, editing a date/amount/cost-basis field, mapping a
+  // symbol, etc.). That rebuild can change the height of content ABOVE
+  // whatever the user was just looking at (a Warnings line disappearing,
+  // a needs-mapping item going away), and since every row is destroyed
+  // and recreated, the browser's own scroll anchoring has nothing stable
+  // to track and leaves the raw scrollY pixel offset untouched -- so the
+  // whole page visibly shifts under a fixed viewport (the user,
+  // 2026-12-08: "after I enter the cost basis for a bond redemption, the
+  // viewport shifts quite drastically"). Rather than wrapping every one
+  // of applyImports()'s many call sites individually, this tracks
+  // whatever row the user last clicked into (capture-phase, so it runs
+  // before that click's own handler can mutate anything) and has
+  // applyImports() itself re-locate that same row afterward and correct
+  // scrollY so it stays exactly where it was on screen -- by a stable
+  // identity attribute (data-record-id/data-symbol/data-row-order,
+  // tagged on each row -- see buildIncomeEventRow et al.), never by DOM
+  // position, since the row's own position is exactly what might move.
+  var lastClickedAnchorSelector = null;
+
+  function anchorSelectorFor(el) {
+    var node = el && el.closest
+      ? el.closest('[data-record-id], [data-symbol], [data-row-order], [data-duplicate-override]')
+      : null;
+    if (!node) return null;
+    // data-duplicate-override is the one of these that can embed a
+    // user-controlled filename (see computeSuspectedDuplicates'
+    // overrideKey) -- CSS.escape so a quote character in it can't break
+    // out of the selector's attribute-value string.
+    var attr = node.hasAttribute('data-record-id') ? 'data-record-id'
+      : node.hasAttribute('data-symbol') ? 'data-symbol'
+      : node.hasAttribute('data-row-order') ? 'data-row-order'
+      : 'data-duplicate-override'; // the checkbox itself -- its plain innerHTML-built <tr> carries no row-level identity of its own
+    return '[' + attr + '="' + CSS.escape(node.getAttribute(attr)) + '"]';
+  }
+
+  function wireScrollAnchorTracking() {
+    document.addEventListener('click', function (e) {
+      lastClickedAnchorSelector = anchorSelectorFor(e.target);
+    }, true); // capture phase -- must run before the click's own handler, which may destroy e.target
+  }
+
+  // Wrap body of a render-triggering action in this to capture/restore
+  // around it. Used by applyImports() itself; exported as a function
+  // (not inlined there) only so recompute()-only paths could opt in too
+  // later if the same jump ever shows up for one of those.
+  function preserveScrollAcrossRerender(action) {
+    // Never lets a selector/measurement problem get in the way of
+    // action() itself (the real import/save work) -- this is a cosmetic
+    // nicety, not something that should ever block or mask a real error
+    // in the render pipeline.
+    var selector = null, beforeTop = null;
+    try {
+      selector = lastClickedAnchorSelector;
+      var anchorBefore = selector ? document.querySelector(selector) : null;
+      beforeTop = anchorBefore ? anchorBefore.getBoundingClientRect().top : null;
+    } catch (e) { /* malformed selector or similar -- just skip the scroll fixup below */ }
+
+    action();
+
+    if (beforeTop == null) return;
+    try {
+      var after = document.querySelector(selector);
+      if (!after) return;
+      var afterTop = after.getBoundingClientRect().top;
+      if (afterTop !== beforeTop) window.scrollBy(0, afterTop - beforeTop);
+    } catch (e) { /* see above */ }
   }
 
   // The plain filename alone can't tell two imports apart when the same
@@ -2022,7 +2566,10 @@
     input.type = 'text';
     input.inputMode = 'decimal';
     input.className = 'money-input';
-    input.style.width = '90px';
+    // width comes from the `td .money-input` CSS rule (fills whatever
+    // room the column's own width -- unspecified for money columns, see
+    // SALES_COLUMNS et al. -- leaves it), not a fixed pixel value here,
+    // so it doesn't clip once a column gets squeezed by its neighbors.
     // null means "not reported" (see adapter-fidelity.js/adapter-schwab.js's
     // blank-cost-basis handling) rather than a real $0 -- shown blank with a
     // placeholder instead of the literal string "null", and typing anything
@@ -2051,9 +2598,10 @@
   // Revert replaced by Remove(disabled)+Undo.
   function buildIncomeEventRow(event) {
     var tr = document.createElement('tr');
+    if (event.recordId) tr.setAttribute('data-record-id', event.recordId); // see preserveScrollAcrossRerender
     if (event._removed) {
       tr.className = 'removed-row';
-      tr.innerHTML = '<td>' + escapeHtml(brokerageLabel(event.brokerage)) + '</td><td>' + escapeHtml(event.date || '') + '</td><td>' + escapeHtml(event.symbol || '') + '</td><td>' +
+      tr.innerHTML = '<td>' + escapeHtml(event.date || '') + '</td><td>' + escapeHtml(event.symbol || '') + '</td><td>' +
         escapeHtml(INCOME_CATEGORY_LABELS[event.category] || event.category) + '</td><td class="num">' + fmtMoney(event.amount) + '</td>';
       // Tax Impact/Source still carry real content (not blank placeholders)
       // even though the transaction is removed -- a quick-mapping picker
@@ -2089,7 +2637,21 @@
     tr.appendChild(amountTd);
 
     var tipTd = document.createElement('td');
-    if (needsSymbolMapping(event)) {
+    if (event.spilloverExcluded) {
+      tr.className = 'spillover-excluded';
+      var spilloverSpan = document.createElement('span');
+      spilloverSpan.className = 'spillover-note';
+      // spilloverNote (see transactions.js's flagPriorYearSpilloverDividends)
+      // already carries the "estimated, not confirmed" caveat into the
+      // tooltip when applicable -- the badge text itself says so too, so
+      // the estimate isn't visible only on hover (the user, 2026-12-08:
+      // "ensure that dates/dividends that are estimated/extrapolated are
+      // flagged as noted as such in the UI").
+      spilloverSpan.textContent = 'Excluded — TY' + event.spilloverExDate.slice(0, 4) + ' spillover' +
+        (event.spilloverExDateEstimated ? ' (estimated)' : '');
+      spilloverSpan.title = event.spilloverNote;
+      tipTd.appendChild(spilloverSpan);
+    } else if (needsSymbolMapping(event)) {
       tipTd.appendChild(buildQuickMappingSelect(event.symbol));
     } else {
       tipTd.textContent = formatIncomeTaxImpact(event, state.symbolMap);
@@ -2111,6 +2673,7 @@
 
   function buildOtherEventRow(event) {
     var tr = document.createElement('tr');
+    if (event.recordId) tr.setAttribute('data-record-id', event.recordId); // see preserveScrollAcrossRerender
     if (event._removed) {
       tr.className = 'removed-row';
       tr.innerHTML = '<td>' + escapeHtml(event.date || '') + '</td><td>' + escapeHtml(event.symbol || '') + '</td><td>' +
@@ -2163,27 +2726,59 @@
     return tr;
   }
 
+  // Null (not an empty string / "Edited" vs "unedited" conflict) when
+  // either date was never actually edited from its imported value --
+  // deliberately NOT flagged, since the brokerage's own reported term
+  // can legitimately disagree with naive date math (e.g. a wash sale's
+  // disallowed-loss holding period carrying over to replacement shares)
+  // and is trusted over this app's own computeHoldingTerm for an
+  // untouched import. Also null once the user has edited Term itself
+  // too -- that's an intentional, already-reconciled choice, not a
+  // conflict (the user, 2026-12-08, re: pending-cost-basis items having
+  // the same conflict surfaced -- extended here to every sale lot since
+  // dateAcquired/dateSold are editable here too).
+  function saleLotTermConflict(lot) {
+    if (!isRecordEdited(lot, ['dateAcquired', 'dateSold'])) return null;
+    if (isRecordEdited(lot, ['term'])) return null;
+    var computedTerm = Transactions.computeHoldingTerm(lot.dateAcquired, lot.dateSold);
+    if (!computedTerm || computedTerm === lot.term) return null;
+    return 'Acquired/sold dates were edited to ' + lot.dateAcquired + ' / ' + lot.dateSold + ', which now indicate ' +
+      (computedTerm === 'LT' ? 'long-term' : 'short-term') + ', but Term is still set to ' +
+      (lot.term === 'LT' ? 'long-term' : 'short-term') + ' -- update one or the other.';
+  }
+
   function buildSaleLotRow(lot) {
     var tr = document.createElement('tr');
+    if (lot.recordId) tr.setAttribute('data-record-id', lot.recordId); // see preserveScrollAcrossRerender
     var costBasisMissing = lot.costBasis == null;
+    var sharesKnown = lot.shares != null && lot.shares > 0;
     if (lot._removed) {
       var gain = lot.proceeds - lot.costBasis;
-      tr.className = costBasisMissing ? 'removed-row cost-basis-missing' : 'removed-row';
-      tr.innerHTML = '<td>' + escapeHtml(lot.symbol) + '</td><td>' + escapeHtml(lot.dateAcquired || '') + '</td><td>' +
+      tr.className = 'removed-row';
+      tr.innerHTML = '<td>' + escapeHtml(lot.symbol) + '</td><td class="num">' + (sharesKnown ? lot.shares.toLocaleString() : '—') +
+        '</td><td class="num">' + (sharesKnown ? fmtMoney(lotSharePrice(lot)) : '—') + '</td><td>' + escapeHtml(lot.dateAcquired || '') + '</td><td>' +
         escapeHtml(lot.dateSold || '') + '</td><td class="num">' + fmtMoney(lot.proceeds) + '</td><td class="num"' +
         (costBasisMissing ? ' title="Cost basis not reported -- assumed $0"' : '') + '>' + fmtMoney(lot.costBasis) +
-        '</td><td>' + (lot.term === 'LT' ? 'Long-term' : 'Short-term') + '</td><td class="num">' + fmtMoney(gain) + '</td><td>' + escapeHtml(brokerageLabel(lot.brokerage)) + '</td>';
+        '</td><td>' + (lot.term === 'LT' ? 'Long' : 'Short') + '</td><td class="num">' + fmtMoney(gain) + '</td><td>' + escapeHtml(brokerageLabel(lot.brokerage)) + '</td>';
       var removedPointerTd = document.createElement('td');
       removedPointerTd.appendChild(buildSourcePointer(lot));
       tr.appendChild(removedPointerTd);
       tr.appendChild(buildTransactionActionCell(lot, ['dateAcquired', 'dateSold', 'proceeds', 'costBasis', 'term']));
       return tr;
     }
-    if (costBasisMissing) tr.className = 'cost-basis-missing';
-
     var symbolTd = document.createElement('td');
     symbolTd.textContent = lot.symbol;
     tr.appendChild(symbolTd);
+
+    var sharesTd = document.createElement('td');
+    sharesTd.className = 'num';
+    sharesTd.textContent = sharesKnown ? lot.shares.toLocaleString() : '—';
+    tr.appendChild(sharesTd);
+
+    var sharePriceTd = document.createElement('td');
+    sharePriceTd.className = 'num';
+    sharePriceTd.textContent = sharesKnown ? fmtMoney(lotSharePrice(lot)) : '—';
+    tr.appendChild(sharePriceTd);
 
     var acquiredTd = document.createElement('td');
     acquiredTd.appendChild(buildDateInput(lot, 'dateAcquired'));
@@ -2200,13 +2795,17 @@
 
     var costTd = document.createElement('td');
     costTd.className = 'num';
-    if (costBasisMissing) costTd.title = 'Cost basis not reported -- assumed $0';
-    costTd.appendChild(buildMoneyInput(lot, 'costBasis'));
+    var costInput = buildMoneyInput(lot, 'costBasis');
+    if (costBasisMissing) {
+      costTd.title = 'Cost basis not reported -- assumed $0';
+      costInput.classList.add('needs-input-field');
+    }
+    costTd.appendChild(costInput);
     tr.appendChild(costTd);
 
     var termTd = document.createElement('td');
     var termSelect = document.createElement('select');
-    [['ST', 'Short-term'], ['LT', 'Long-term']].forEach(function (pair) {
+    [['ST', 'Short'], ['LT', 'Long']].forEach(function (pair) {
       var opt = document.createElement('option');
       opt.value = pair[0];
       opt.textContent = pair[1];
@@ -2214,7 +2813,7 @@
     });
     termSelect.value = lot.term === 'LT' ? 'LT' : 'ST';
     termSelect.addEventListener('change', function () { lot.term = termSelect.value; applyImports(); });
-    markEditedField(termSelect, lot, 'term', function (v) { return v === 'LT' ? 'Long-term' : 'Short-term'; });
+    markEditedField(termSelect, lot, 'term', function (v) { return v === 'LT' ? 'Long' : 'Short'; });
     termTd.appendChild(termSelect);
     tr.appendChild(termTd);
 
@@ -2239,7 +2838,23 @@
       removeTransactionRecord(bucket, lot);
     }));
 
-    return tr;
+    var termConflict = saleLotTermConflict(lot);
+    if (!termConflict) return tr;
+
+    // Same full-width warning-row treatment as a pending item's lot-
+    // quantity mismatch (pendingItemErrors/.pending-lot-error) -- the
+    // user, 2026-12-08: "highlight the conflict like we do when
+    // quantities sold for a lot doesn't sum up."
+    var frag = document.createDocumentFragment();
+    frag.appendChild(tr);
+    var conflictTr = document.createElement('tr');
+    var conflictTd = document.createElement('td');
+    conflictTd.colSpan = 12;
+    conflictTd.className = 'pending-lot-error';
+    conflictTd.textContent = termConflict;
+    conflictTr.appendChild(conflictTd);
+    frag.appendChild(conflictTr);
+    return frag;
   }
 
   // The Vanguard "no cost basis in the export" case. Already counted in
@@ -2265,11 +2880,14 @@
     var frag = document.createDocumentFragment();
 
     if (item._removed) {
+      var removedSharesKnown = item.shares != null && item.shares > 0;
       var removedTr = document.createElement('tr');
       removedTr.className = 'removed-row';
-      removedTr.innerHTML = '<td>' + escapeHtml(item.symbol || '') + '</td><td>' + escapeHtml(item.dateAcquired || '') + '</td><td>' +
+      if (item.recordId) removedTr.setAttribute('data-record-id', item.recordId); // see preserveScrollAcrossRerender
+      removedTr.innerHTML = '<td>' + escapeHtml(item.symbol || '') + '</td><td class="num">' + (removedSharesKnown ? item.shares.toLocaleString() : '—') +
+        '</td><td class="num">' + (removedSharesKnown ? fmtMoney(lotSharePrice(item)) : '—') + '</td><td>' + escapeHtml(item.dateAcquired || '') + '</td><td>' +
         escapeHtml(item.dateSold || '') + '</td><td class="num">' + fmtMoney(item.proceeds) + '</td><td class="num">' +
-        (item.costBasis == null ? '—' : fmtMoney(item.costBasis)) + '</td><td>' + (item.term === 'LT' ? 'Long-term' : 'Short-term') + '</td><td></td><td>' + escapeHtml(brokerageLabel(item.brokerage)) + '</td>';
+        (item.costBasis == null ? '—' : fmtMoney(item.costBasis)) + '</td><td>' + (item.term === 'LT' ? 'Long' : 'Short') + '</td><td></td><td>' + escapeHtml(brokerageLabel(item.brokerage)) + '</td>';
       // No Revert here -- this row type's only tracked fields (dateAcquired/costBasis/term/childLots)
       // can't be meaningfully diffed against _original (childLots especially), so fields is empty and
       // isRecordEdited() always reports "not edited," same as skipping Revert outright.
@@ -2284,50 +2902,148 @@
     }
 
     var tr = document.createElement('tr');
+    if (item.recordId) tr.setAttribute('data-record-id', item.recordId); // see preserveScrollAcrossRerender
+
+    // Shared by the Acquired/Cost Basis/Term cells below and the
+    // uncovered-shares note further down, so all four read one
+    // consistent picture of how much of this sale the child lots
+    // actually cover.
+    var activeChildLots = item.childLots.filter(function (c) { return c.shares > 0; });
+    var allocatedShares = 0;
+    activeChildLots.forEach(function (c) { allocatedShares += c.shares; });
+    var remainingShares = roundShares(Math.max(0, (item.shares || 0) - allocatedShares));
+    var fullyCoveredByLots = activeChildLots.length > 0 && remainingShares === 0;
+
+    // Once every active lot below has its own cost basis AND they fully
+    // cover the sale (no remainder left for item.costBasis to apply to
+    // -- see deriveLotsFromPendingItem, which only ever uses item.costBasis
+    // for an uncovered remainder), the top-level field is otherwise just
+    // sitting there unused. Auto-fill it with the lots' own total the
+    // first time that becomes true, and flag it (rather than silently
+    // overwrite) if the user had already typed something different there
+    // -- the user, 2026-12-09: "the summed up cost populates the top-
+    // level cost basis value unless a value already exists... flag that
+    // value if it isn't equal to the sum."
+    var childLotCostSum = null;
+    if (fullyCoveredByLots && activeChildLots.every(function (c) { return c.costBasis != null; })) {
+      childLotCostSum = 0;
+      activeChildLots.forEach(function (c) { childLotCostSum += c.costBasis; });
+      childLotCostSum = round2(childLotCostSum);
+    }
+    var costBasisMismatch = false;
+    if (childLotCostSum != null) {
+      if (item.costBasis == null) {
+        item.costBasis = childLotCostSum;
+      } else if (Math.abs(item.costBasis - childLotCostSum) > 0.005) {
+        costBasisMismatch = true;
+      }
+    }
+
     // Any shares not covered by a child lot below count at this $0 default
-    // until item.costBasis is filled in -- same assumed-$0/translucent
-    // treatment as a Fidelity/Schwab sale missing its reported cost basis
-    // (see buildSaleLotRow), not a Vanguard-only thing despite this
-    // function's name (only Vanguard needs the child-lot-splitting UI;
-    // every brokerage's missing-cost-basis sales share the same $0
-    // assumption and styling once they reach effectiveSaleLots/the chart).
-    if (item.costBasis == null) tr.className = 'cost-basis-missing';
+    // until item.costBasis is filled in -- same assumed-$0 treatment as a
+    // Fidelity/Schwab sale missing its reported cost basis (see
+    // buildSaleLotRow), not a Vanguard-only thing despite this function's
+    // name (only Vanguard needs the child-lot-splitting UI; every
+    // brokerage's missing-cost-basis sales share the same $0 assumption
+    // once they reach effectiveSaleLots/the chart). Flagged by highlighting
+    // just the Cost Basis field below, not the whole row -- same reasoning
+    // as buildSaleLotRow's own costTd highlight. A mismatch against the
+    // lots' own total (above) gets the same highlight treatment, since
+    // either way the field needs the user's attention.
+    var costBasisMissing = item.costBasis == null && !fullyCoveredByLots;
 
     var symbolTd = document.createElement('td');
     symbolTd.textContent = item.symbol;
     tr.appendChild(symbolTd);
 
+    var itemSharesKnown = item.shares != null && item.shares > 0;
+    var sharesTd = document.createElement('td');
+    sharesTd.className = 'num';
+    sharesTd.textContent = itemSharesKnown ? item.shares.toLocaleString() : '—';
+    tr.appendChild(sharesTd);
+
+    var sharePriceTd = document.createElement('td');
+    sharePriceTd.className = 'num';
+    sharePriceTd.textContent = itemSharesKnown ? fmtMoney(lotSharePrice(item)) : '—';
+    tr.appendChild(sharePriceTd);
+
     var acquiredTd = document.createElement('td');
-    var acquiredInput = document.createElement('input');
-    acquiredInput.type = 'date';
-    acquiredInput.value = item.dateAcquired || '';
-    acquiredInput.title = 'Acquisition date for any shares not covered by a lot below.';
-    acquiredInput.addEventListener('change', function () {
-      item.dateAcquired = acquiredInput.value;
-      applyImports();
-    });
-    acquiredTd.appendChild(acquiredInput);
+    // More than one lot means more than one acquisition date already --
+    // this field can't show a single one, so it's replaced with a plain
+    // "various" note instead of an editable date (the user, 2026-12-09).
+    // The date input (which, same as Cost Basis/Term, really only ever
+    // applied to an uncovered remainder) only still makes sense with
+    // zero or one lot entered.
+    if (activeChildLots.length > 1) {
+      var variousNote = document.createElement('span');
+      variousNote.className = 'muted';
+      variousNote.textContent = 'various';
+      variousNote.title = 'This sale is split across lots acquired on different dates -- see the lot detail below.';
+      acquiredTd.appendChild(variousNote);
+    } else {
+      var acquiredInput = document.createElement('input');
+      acquiredInput.type = 'date';
+      acquiredInput.value = item.dateAcquired || '';
+      acquiredInput.title = 'Acquisition date for any shares not covered by a lot below.';
+      if (!item.dateAcquired && !fullyCoveredByLots) acquiredInput.classList.add('needs-input-field');
+      acquiredInput.addEventListener('change', function () {
+        item.dateAcquired = acquiredInput.value;
+        applyImports();
+      });
+      acquiredTd.appendChild(acquiredInput);
+    }
     tr.appendChild(acquiredTd);
 
+    // Sale date and proceeds are facts Vanguard did report (unlike
+    // dateAcquired/costBasis below, which this row exists to fill in) --
+    // genuinely editable here too, same as every other transaction row
+    // (the user, 2026-12-07: "I don't understand why the Sale Date and
+    // Proceeds values aren't editable for these rows. It should be no
+    // different than other transaction rows").
     var soldTd = document.createElement('td');
-    soldTd.textContent = item.dateSold || '';
+    var soldInput = document.createElement('input');
+    soldInput.type = 'date';
+    soldInput.value = item.dateSold || '';
+    soldInput.addEventListener('change', function () {
+      item.dateSold = soldInput.value;
+      applyImports();
+    });
+    soldTd.appendChild(soldInput);
     tr.appendChild(soldTd);
 
     var proceedsTd = document.createElement('td');
     proceedsTd.className = 'num';
-    proceedsTd.textContent = fmtMoney(item.proceeds);
+    var proceedsInput = document.createElement('input');
+    proceedsInput.type = 'text';
+    proceedsInput.inputMode = 'decimal';
+    proceedsInput.className = 'money-input';
+    proceedsInput.value = item.proceeds;
+    proceedsInput.addEventListener('change', function () {
+      item.proceeds = Csv.parseMoney(proceedsInput.value);
+      applyImports();
+    });
+    proceedsTd.appendChild(proceedsInput);
     tr.appendChild(proceedsTd);
 
     var costTd = document.createElement('td');
     costTd.className = 'num';
     var costInput = document.createElement('input');
-    costInput.type = 'number';
-    costInput.placeholder = '0';
-    costInput.title = 'Cost basis for any shares not covered by a lot below. Counted as $0 until filled in.';
+    costInput.type = 'text';
+    costInput.inputMode = 'decimal';
+    costInput.className = 'money-input';
+    costInput.placeholder = '0 (not reported)';
+    if (costBasisMismatch) {
+      costInput.classList.add('needs-input-field');
+      costInput.title = 'This doesn\'t match the lots\' own total cost basis below (' + fmtMoney(childLotCostSum) + ') -- double-check which one is right.';
+    } else {
+      costInput.title = fullyCoveredByLots
+        ? 'Filled in from the lots\' own total cost basis below -- unused unless you remove or shrink a lot and leave shares uncovered again.'
+        : 'Cost basis for any shares not covered by a lot below. Counted as $0 until filled in.';
+      if (costBasisMissing) costInput.classList.add('needs-input-field');
+    }
     if (item.costBasis != null) costInput.value = item.costBasis;
     costInput.addEventListener('change', function () {
-      var v = parseFloat(costInput.value);
-      item.costBasis = (costInput.value === '' || isNaN(v)) ? null : v;
+      item.costBasis = costInput.value.trim() === '' ? null : Csv.parseMoney(costInput.value);
       applyImports();
     });
     costTd.appendChild(costInput);
@@ -2335,14 +3051,62 @@
 
     var termTd = document.createElement('td');
     var termSelect = document.createElement('select');
-    [['ST', 'Short-term'], ['LT', 'Long-term']].forEach(function (pair) {
+
+    // "Mixed" is a derived summary of the lots actually in effect (the
+    // override below plus every child lot -- see pendingItemTerms), never
+    // something the user picks to force a mix into existence, so it only
+    // ever appears as a third, disabled option standing in for Short/
+    // Long -- previously a separate note floating next to the dropdown,
+    // which still showed a plain "Short"/"Long" underneath it as if that
+    // were the real answer (the user, 2026-12-09: "'Mixed' shows up as
+    // text under the Long/Short dropdown when it's supposed to be a
+    // value in the dropdown"). Only meaningful once there's at least one
+    // child lot to actually disagree WITH (pendingItemTerms itself always
+    // needs deriveLotsFromPendingItem's full derivation, not worth
+    // running when there's nothing to mix).
+    var isMixed = activeChildLots.length > 0 && pendingItemTerms(item).length > 1;
+
+    if (isMixed) {
+      var mixedOpt = document.createElement('option');
+      mixedOpt.value = 'Mixed';
+      mixedOpt.textContent = 'Mixed';
+      termSelect.appendChild(mixedOpt);
+    }
+    [['ST', 'Short'], ['LT', 'Long']].forEach(function (pair) {
       var opt = document.createElement('option');
       opt.value = pair[0];
       opt.textContent = pair[1];
       termSelect.appendChild(opt);
     });
-    termSelect.value = item.term || 'ST';
-    termSelect.title = 'Term for any shares not covered by a lot below.';
+    if (isMixed) {
+      termSelect.value = 'Mixed';
+      termSelect.disabled = true;
+      termSelect.title = 'This sale\'s lots span both short-term and long-term holding periods -- see the lot detail below. Resolve the mix there (or by covering the remaining shares, if any) before overriding a single term here.';
+    } else if (fullyCoveredByLots) {
+      // No remainder left for this override to apply to -- show the one
+      // real term every lot below actually agrees on (not item.term ||
+      // computeHoldingTerm(item.dateAcquired, item.dateSold), which only
+      // ever describes an uncovered remainder and, with none left, falls
+      // through to a bare 'ST' default for lack of any date to compute
+      // from -- wrongly displayed as "Short" even when every lot below
+      // is plainly long-term, the user, 2026-12-09: "all of the
+      // acquisition dates were older than 1 yr before sale, yet the
+      // 'Mixed' text showed up" -- same root cause, a step short of
+      // Mixed: a single, correct term misreported as the wrong one).
+      termSelect.value = pendingItemTerms(item)[0];
+      termSelect.disabled = true;
+      termSelect.title = 'Every lot below is ' + (termSelect.value === 'LT' ? 'long' : 'short') + '-term -- not editable here since there\'s no remainder left for an override to apply to.';
+    } else {
+      // Previously hardcoded to item.term || 'ST', which still showed 'ST'
+      // even once a real dateAcquired/dateSold pair plainly implied 'LT' --
+      // the select never looked like it "updated" as a result (the user,
+      // 2026-12-08). Falls back to the computed term first, same priority
+      // deriveLotsFromPendingItem itself uses for this exact (uncovered-
+      // shares) lot, so the select always previews the term actually in
+      // effect until the user deliberately overrides it.
+      termSelect.value = item.term || Transactions.computeHoldingTerm(item.dateAcquired, item.dateSold) || 'ST';
+      termSelect.title = 'Term for any shares not covered by a lot below.';
+    }
     termSelect.addEventListener('change', function () {
       item.term = termSelect.value;
       applyImports();
@@ -2350,16 +3114,14 @@
     termTd.appendChild(termSelect);
     tr.appendChild(termTd);
 
-    var actionTd = document.createElement('td');
-    var addLotBtn = document.createElement('button');
-    addLotBtn.className = 'small';
-    addLotBtn.textContent = '+ Add Lot';
-    addLotBtn.addEventListener('click', function () {
-      item.childLots.push({ shares: null, dateAcquired: '', costBasis: null });
-      applyImports();
-    });
-    actionTd.appendChild(addLotBtn);
-    tr.appendChild(actionTd);
+    // No Gain/(Loss) figure to show until this item is resolved -- blank,
+    // not "+ Add Lot" (used to live here: a table column it had to compete
+    // for width with Proceeds/Cost Basis in, even though splitting into
+    // lots is entirely optional -- the user, 2026-12-08. Moved to its own
+    // full-width row below instead, same row type the lots themselves use).
+    var gainTd = document.createElement('td');
+    gainTd.className = 'num';
+    tr.appendChild(gainTd);
 
     tr.appendChild(buildBrokerageTd(item));
 
@@ -2377,7 +3139,7 @@
       var childTr = document.createElement('tr');
       childTr.className = 'pending-lot-detail';
       var childTd = document.createElement('td');
-      childTd.colSpan = 10;
+      childTd.colSpan = 12;
       var wrap = document.createElement('div');
       wrap.className = 'inline-fields';
 
@@ -2414,17 +3176,23 @@
 
       var costLabel = document.createElement('span');
       costLabel.className = 'muted';
-      costLabel.textContent = 'cost basis $';
+      costLabel.textContent = 'cost basis';
       wrap.appendChild(costLabel);
 
       var lotCostInput = document.createElement('input');
-      lotCostInput.type = 'number';
+      lotCostInput.type = 'text';
+      lotCostInput.inputMode = 'decimal';
+      lotCostInput.className = 'money-input';
       lotCostInput.placeholder = '0';
-      lotCostInput.style.width = '6rem';
+      // Wide enough for a formatted "$1,234,567.89" without clipping --
+      // narrower than that (type="number" previously, whose up/down
+      // spinner crowds a narrow field even more) was cutting into the
+      // value itself (the user, 2026-12-09: "be mindful of controls
+      // covering up the amount value").
+      lotCostInput.style.width = '9rem';
       if (childLot.costBasis != null) lotCostInput.value = childLot.costBasis;
       lotCostInput.addEventListener('change', function () {
-        var v = parseFloat(lotCostInput.value);
-        childLot.costBasis = isNaN(v) ? null : v;
+        childLot.costBasis = lotCostInput.value.trim() === '' ? null : Csv.parseMoney(lotCostInput.value);
         applyImports();
       });
       wrap.appendChild(lotCostInput);
@@ -2443,26 +3211,48 @@
       frag.appendChild(childTr);
     });
 
-    if (item.childLots.length > 0) {
-      var allocated = 0;
-      item.childLots.forEach(function (c) { if (c.shares > 0) allocated += c.shares; });
-      var remaining = Math.max(0, (item.shares || 0) - allocated);
-      if (remaining > 0) {
-        var remTr = document.createElement('tr');
-        var remTd = document.createElement('td');
-        remTd.colSpan = 10;
-        remTd.className = 'muted';
-        remTd.textContent = remaining + ' of ' + item.shares + ' shares not yet covered by a lot above — use the cost basis/term/date acquired fields above for them.';
-        remTr.appendChild(remTd);
-        frag.appendChild(remTr);
-      }
+    if (item.childLots.length > 0 && remainingShares > 0) {
+      var remTr = document.createElement('tr');
+      var remTd = document.createElement('td');
+      remTd.colSpan = 12;
+      remTd.className = 'muted';
+      remTd.textContent = remainingShares + ' of ' + item.shares + ' shares not yet covered by a lot above — use the cost basis/term/date acquired fields above for them.';
+      remTr.appendChild(remTd);
+      frag.appendChild(remTr);
     }
+
+    // Entirely optional -- most pending items are resolved with just the
+    // cost basis/date acquired fields on the main row above, never
+    // touching this. A full-width row of its own (not a table column
+    // shared with Proceeds/Cost Basis/Gain) so reaching for it never
+    // squeezes those out of view (the user, 2026-12-08).
+    var addLotTr = document.createElement('tr');
+    addLotTr.className = 'pending-lot-detail';
+    var addLotTd = document.createElement('td');
+    addLotTd.colSpan = 12;
+    var addLotWrap = document.createElement('div');
+    addLotWrap.className = 'inline-fields';
+    var addLotLabel = document.createElement('span');
+    addLotLabel.className = 'muted';
+    addLotLabel.textContent = 'Optional: split this sale into individually dated/priced lots instead —';
+    addLotWrap.appendChild(addLotLabel);
+    var addLotBtn = document.createElement('button');
+    addLotBtn.className = 'small';
+    addLotBtn.textContent = '+ Add Lot';
+    addLotBtn.addEventListener('click', function () {
+      item.childLots.push({ shares: null, dateAcquired: '', costBasis: null });
+      applyImports();
+    });
+    addLotWrap.appendChild(addLotBtn);
+    addLotTd.appendChild(addLotWrap);
+    addLotTr.appendChild(addLotTd);
+    frag.appendChild(addLotTr);
 
     var errors = pendingItemErrors(item);
     if (errors.length > 0) {
       var errTr = document.createElement('tr');
       var errTd = document.createElement('td');
-      errTd.colSpan = 10;
+      errTd.colSpan = 12;
       errTd.className = 'pending-lot-error';
       errTd.textContent = errors.join(' ');
       errTr.appendChild(errTd);
@@ -2484,6 +3274,11 @@
   function buildTreasuryRedemptionRow(entry) {
     var r = entry.redemption;
     var tr = document.createElement('tr');
+    // Stays the same across the unresolved -> resolved transition (the
+    // redemption record itself is never replaced, just re-rendered) --
+    // see preserveScrollAcrossRerender, which uses this to re-locate the
+    // row after the Resolve button's applyImports() rebuilds everything.
+    if (r.recordId) tr.setAttribute('data-record-id', r.recordId);
 
     if (r._removed) {
       tr.className = 'removed-row';
@@ -2632,7 +3427,9 @@
       });
       headerRow.appendChild(th);
     });
-    headerRow.appendChild(document.createElement('th')); // blank -- row actions column, never sortable/filterable
+    var actionsTh = document.createElement('th'); // blank -- row actions column, never sortable/filterable
+    actionsTh.style.width = '90px'; // fits Remove, or Revert/Remove (or Remove/Restore) stacked on two lines
+    headerRow.appendChild(actionsTh);
 
     thead.appendChild(headerRow);
     table.appendChild(thead);
@@ -3149,6 +3946,18 @@
   // below covers both without caring which kind a given row is.
   function lotLikeRecord(entry) { return entry.item || entry; }
 
+  // Share price is always proceeds/shares, derived the same way for
+  // every brokerage (Schwab's own "Proceeds Per Share" column is never
+  // read directly -- see adapter-schwab.js's comment on why), rather
+  // than shown separately per source. Null -- not $0 or an exception --
+  // when shares isn't a usable positive number: no quantity column in
+  // the source export at all (resolved lots imported before 2026-12-08),
+  // or a pending Vanguard item with no shares entered yet.
+  function lotSharePrice(record) {
+    var shares = record.shares;
+    return (shares && shares > 0) ? record.proceeds / shares : null;
+  }
+
   // Every adapter-produced record already carries its own brokerage key
   // (see transactions.js's record shapes) -- this just maps the handful
   // of known keys to a display label, falling back to the raw key for
@@ -3168,48 +3977,69 @@
     return BROKERAGE_LABELS[key] || key || '';
   }
 
+  // Explicit widths below are for columns whose content is bounded to a
+  // predictable, short length (a ticker, a date, a two-word term, a
+  // dollar amount that's rarely more than 6 figures, a "Source" link) --
+  // table-layout: fixed would otherwise split the table's width evenly
+  // across every column with no width set. Proceeds/Cost Basis are the
+  // two columns left unspecified on purpose: they're real <input>s a
+  // too-narrow column would silently clip (not just wrap) the value of,
+  // so they're the ones that absorb whatever width the sized columns
+  // don't need -- the user, 2026-12-08.
   var SALES_COLUMNS = [
-    { label: 'Symbol', getValue: function (e) { return lotLikeRecord(e).symbol || ''; } },
-    { label: 'Acquired', width: '135px', getValue: function (e) { var d = lotLikeRecord(e).dateAcquired; return toIsoDateForInput(d) || d || ''; } },
-    { label: 'Sold', width: '135px', getValue: function (e) { var d = lotLikeRecord(e).dateSold; return toIsoDateForInput(d) || d || ''; } },
+    { label: 'Symbol', width: '65px', getValue: function (e) { return lotLikeRecord(e).symbol || ''; } },
+    { label: 'Quantity', width: '85px', numeric: true, getValue: function (e) { var r = lotLikeRecord(e); return (r.shares != null && r.shares > 0) ? r.shares : null; } },
+    { label: 'Share Price', width: '75px', numeric: true, getValue: function (e) { return lotSharePrice(lotLikeRecord(e)); } },
+    { label: 'Acquired', width: '120px', getValue: function (e) { var d = lotLikeRecord(e).dateAcquired; return toIsoDateForInput(d) || d || ''; } },
+    { label: 'Sold', width: '120px', getValue: function (e) { var d = lotLikeRecord(e).dateSold; return toIsoDateForInput(d) || d || ''; } },
     { label: 'Proceeds', numeric: true, getValue: function (e) { return lotLikeRecord(e).proceeds || 0; } },
     { label: 'Cost Basis', numeric: true, getValue: function (e) { var r = lotLikeRecord(e); return r.costBasis == null ? 0 : r.costBasis; } },
-    { label: 'Term', getValue: function (e) { return lotLikeRecord(e).term === 'LT' ? 'Long-term' : 'Short-term'; } },
-    { label: 'Gain/(Loss)', numeric: true, getValue: function (e) { var r = lotLikeRecord(e); var cb = r.costBasis == null ? 0 : r.costBasis; return (r.proceeds || 0) - cb; } },
-    { label: 'Brokerage', width: '150px', getValue: function (e) { return brokerageLabel(lotLikeRecord(e).brokerage); } },
-    { label: 'Source Row', getValue: function (e) { return sourcePointerLabel(lotLikeRecord(e)); } }
+    // "Mixed" mirrors buildPendingCostBasisRow's own note -- a pending
+    // item whose child lots span both short- and long-term holding
+    // periods (see pendingItemTerms). A resolved saleLot (or a pending
+    // item with no qualifying child lots) falls back to the same
+    // computed-term priority the row itself previews.
+    { label: 'Term', width: '80px', getValue: function (e) {
+        if (e.item && (e.item.childLots || []).some(function (c) { return c.shares > 0; }) && pendingItemTerms(e.item).length > 1) return 'Mixed';
+        var r = lotLikeRecord(e);
+        var term = r.term || Transactions.computeHoldingTerm(r.dateAcquired, r.dateSold) || 'ST';
+        return term === 'LT' ? 'Long' : 'Short';
+      } },
+    { label: 'Gain/(Loss)', width: '95px', numeric: true, getValue: function (e) { var r = lotLikeRecord(e); var cb = r.costBasis == null ? 0 : r.costBasis; return (r.proceeds || 0) - cb; } },
+    { label: 'Brokerage', width: '100px', getValue: function (e) { return brokerageLabel(lotLikeRecord(e).brokerage); } },
+    { label: 'Source', width: '65px', getValue: function (e) { return sourcePointerLabel(lotLikeRecord(e)); } }
   ];
 
   // Shared by Dividends and Interest -- same row shape (see
   // buildIncomeEventRow), just a different category filter upstream in
   // buildTransactionDetailGroups.
   var INCOME_COLUMNS = [
-    { label: 'Date', width: '135px', getValue: function (e) { return toIsoDateForInput(e.date) || e.date || ''; } },
-    { label: 'Symbol', getValue: function (e) { return e.symbol || ''; } },
+    { label: 'Date', width: '120px', getValue: function (e) { return toIsoDateForInput(e.date) || e.date || ''; } },
+    { label: 'Symbol', width: '65px', getValue: function (e) { return e.symbol || ''; } },
     { label: 'Category', getValue: function (e) { return INCOME_CATEGORY_LABELS[e.category] || e.category || ''; } },
     { label: 'Amount', numeric: true, getValue: function (e) { return e.amount || 0; } },
     { label: 'Tax Impact', sortable: false, getValue: function (e) { return needsSymbolMapping(e) ? 'Needs mapping' : formatIncomeTaxImpact(e, state.symbolMap); } },
-    { label: 'Brokerage', width: '150px', getValue: function (e) { return brokerageLabel(e.brokerage); } },
-    { label: 'Source Row', getValue: function (e) { return sourcePointerLabel(e); } }
+    { label: 'Brokerage', width: '100px', getValue: function (e) { return brokerageLabel(e.brokerage); } },
+    { label: 'Source', width: '65px', getValue: function (e) { return sourcePointerLabel(e); } }
   ];
 
   var OTHER_COLUMNS = [
-    { label: 'Date', width: '135px', getValue: function (e) { return toIsoDateForInput(e.date) || e.date || ''; } },
-    { label: 'Symbol', getValue: function (e) { return e.symbol || ''; } },
+    { label: 'Date', width: '120px', getValue: function (e) { return toIsoDateForInput(e.date) || e.date || ''; } },
+    { label: 'Symbol', width: '65px', getValue: function (e) { return e.symbol || ''; } },
     { label: 'Activity', getValue: function (e) { return e.action || ''; } },
     { label: 'Amount', numeric: true, getValue: function (e) { return e.amount || 0; } },
     { label: 'Category', getValue: function (e) { return INCOME_CATEGORY_LABELS[e.category] || e.category || ''; } },
-    { label: 'Brokerage', width: '150px', getValue: function (e) { return brokerageLabel(e.brokerage); } },
-    { label: 'Source Row', getValue: function (e) { return sourcePointerLabel(e); } }
+    { label: 'Brokerage', width: '100px', getValue: function (e) { return brokerageLabel(e.brokerage); } },
+    { label: 'Source', width: '65px', getValue: function (e) { return sourcePointerLabel(e); } }
   ];
 
   var TREASURY_COLUMNS = [
-    { label: 'CUSIP', getValue: function (e) { return e.redemption.cusip || ''; } },
-    { label: 'Date', width: '135px', getValue: function (e) { var d = e.redemption.date; return toIsoDateForInput(d) || d || ''; } },
+    { label: 'CUSIP', width: '100px', getValue: function (e) { return e.redemption.cusip || ''; } },
+    { label: 'Date', width: '120px', getValue: function (e) { var d = e.redemption.date; return toIsoDateForInput(d) || d || ''; } },
     { label: 'Face Value', numeric: true, getValue: function (e) { return e.redemption.faceValue || 0; } },
     { label: 'Interest Income', numeric: true, colspan: 2, getValue: function (e) { return e.interest; } },
-    { label: 'Brokerage', width: '150px', getValue: function (e) { return brokerageLabel(e.redemption.brokerage); } },
-    { label: 'Source Row', getValue: function (e) { return sourcePointerLabel(e.redemption); } }
+    { label: 'Brokerage', width: '100px', getValue: function (e) { return brokerageLabel(e.redemption.brokerage); } },
+    { label: 'Source', width: '65px', getValue: function (e) { return sourcePointerLabel(e.redemption); } }
   ];
 
   // The Import Brokerage Exports section's own cumulative list of every
@@ -3462,7 +4292,138 @@
   // everything), so the chart behaves exactly as before until someone
   // actually checks a box. Deliberately not part of `state`/persisted —
   // a display filter, not data.
-  var chartFilter = { files: {}, symbols: {} };
+  // dateBasis: 'ex' (default) buckets an actual distribution by its real
+  // ex/record date when known (the date that actually pegs it to a tax
+  // year -- see transactions.js's flagPriorYearSpilloverDividends) rather
+  // than its pay date, which can land in a different month -- or even a
+  // different tax year entirely, for a spillover case (see below). 'pay'
+  // switches every actual distribution back to plain pay-date bucketing,
+  // the raw real-world cash-timing view. Resolving a specific ex-date for
+  // an ordinary (non-spillover) actual distribution relies on matching it
+  // against the imported Dividend Schedule's own occurred-entry history
+  // (see scheduleExDateForActualEvent below) -- when no Dividend Schedule
+  // is imported for that symbol, or it has no matching entry, this falls
+  // back to the same date used for 'pay' (the original, pre-2026-12-08
+  // behavior, which only ever special-cased the one flagged spillover
+  // event). A projected entry needs BOTH modes' own lookup -- its .date
+  // is only ever ONE of the two dates (the real ex-date for an occurred=
+  // true entry, straight from trailing history; the pay-date TARGET for
+  // a still-upcoming occurred=false one -- see dividends.js's
+  // projectHoldings), with the other one only ever carried as a separate
+  // display-only field (dropped by projectHoldings when it builds the
+  // income event) -- see scheduleDateFieldForProjectedEvent below, which
+  // re-attaches whichever one the current mode needs. Without this, Ex
+  // mode couldn't reveal a projected Q4 distribution landing in the
+  // spillover window (ex-date this Q4, pay-date next January, so .date
+  // alone would place it outside this tax year entirely -- the user,
+  // 2026-12-08: "I see Mar, Jun, Sep (why not Dec?) for the projected
+  // records"), and Pay mode couldn't show an ordinary occurred=true
+  // entry's real pay date at all, since .date there is always its
+  // ex-date (the user, 2026-12-08, after the Ex-mode-only fix landed:
+  // "when I look at the pay view, my projected SPY dividends sit in the
+  // projected ex months, not the projected pay months").
+  var chartFilter = { files: {}, symbols: {}, dateBasis: 'ex' };
+
+  // A schedule entry's payDate is often an ESTIMATE (ex-date + this
+  // fund's own observed median ex-to-pay lag, not a fact about this
+  // specific distribution -- see fetch_dividend_schedule.py's
+  // estimate_historical_pay_date), so it can land a few days off from
+  // the real transaction's actual recorded settlement date even for the
+  // correct, matching distribution. Requiring exact equality (as this
+  // used to) meant a lucky coincidence matched (e.g. SPY's Oct->Nov
+  // quarter) while an equally real distribution just a day or two off
+  // didn't (its Apr/Jul quarters) -- same root cause, inconsistent
+  // result (the user, 2026-12-08: "I expected the bars to shift back and
+  // forth by a month with each swap. But that's not the case."). Nearby-
+  // within-tolerance instead, keeping the CLOSEST match -- quarters are
+  // ~90 days apart, so a 10-day tolerance can't cross into a neighboring
+  // one.
+  var SCHEDULE_PAY_DATE_MATCH_TOLERANCE_DAYS = 10;
+
+  // ISO-date-string -> whole-day count, for comparing two dates by
+  // calendar days apart without local-timezone day-boundary drift (new
+  // Date(iso) would parse at UTC midnight but a plain subtraction of two
+  // such Dates is still exact in ms, so this really only exists to turn
+  // that into a plain day count for the tolerance comparison above).
+  function isoDayNumber(iso) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+    if (!m) return null;
+    return Math.round(Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000);
+  }
+
+  // Finds the real ex-date the imported Dividend Schedule recorded for
+  // the actual distribution that paid out on (or near) payDateStr, if
+  // any -- lets the Ex/Pay chart toggle move every ordinary distribution
+  // (SPY's Apr/Jul/Oct, not just the Jan spillover case), since the
+  // schedule's own per-distribution history (added 2026-12-08 -- see
+  // adapter-dividend-schedule.js and fetch_dividend_schedule.py's
+  // project_symbol) already carries one for every occurred entry, issuer
+  // calendar/Nasdaq-confirmed or not. Matches within
+  // SCHEDULE_PAY_DATE_MATCH_TOLERANCE_DAYS of the schedule entry's own
+  // payDate, not its (always-real, never estimated) ex-date -- so this
+  // still finds the right entry even when that payDate itself is only a
+  // calendar-derived or generic-lag ESTIMATE (payDateEstimated), same as
+  // the transaction-detail table already shows that date either way (the
+  // user, 2026-12-08: "if I want to see the dividends by pay date... I
+  // want to see all dividends displayed according to their (best guessed
+  // at) pay date and ditto for ex date" -- don't require a confirmed-only
+  // match). Both dates are normalized to ISO first since the actual
+  // transaction's date and the schedule's payDate can come from different
+  // adapters using different raw formats (see toIsoDateForInput).
+  function scheduleExDateForActualEvent(symbol, payDateStr) {
+    var schedule = state.imports.dividendSchedule[symbol];
+    if (!schedule || !schedule.upcoming) return null;
+    var targetDay = isoDayNumber(toIsoDateForInput(payDateStr));
+    if (targetDay == null) return null;
+    var best = null, bestDiff = Infinity;
+    for (var i = 0; i < schedule.upcoming.length; i++) {
+      var entry = schedule.upcoming[i];
+      if (!entry.occurred || !entry.payDate) continue;
+      var entryDay = isoDayNumber(toIsoDateForInput(entry.payDate));
+      if (entryDay == null) continue;
+      var diff = Math.abs(entryDay - targetDay);
+      if (diff <= SCHEDULE_PAY_DATE_MATCH_TOLERANCE_DAYS && diff < bestDiff) {
+        best = entry.date;
+        bestDiff = diff;
+      }
+    }
+    return best;
+  }
+
+  // Companion to scheduleExDateForActualEvent, for a 'projected' income
+  // event instead of an actual one -- matches EXACTLY (no tolerance
+  // needed) since a projected event's .date is always copied verbatim
+  // from one of this schedule's own upcoming[] entries (see
+  // dividends.js's projectHoldings), not independently re-derived the
+  // way an actual transaction's recorded date is. `field` is 'exDate' for
+  // Ex mode or 'payDate' for Pay mode -- both are display-only fields on
+  // the schedule entry that projectHoldings drops when it builds the
+  // income event, keeping only .date (the ex-date for an occurred=true
+  // entry, the pay-date target for an occurred=false one -- see
+  // fetch_dividend_schedule.py's project_symbol), so BOTH toggle modes
+  // need their own lookup here to recover whichever one .date ISN'T (the
+  // user, 2026-12-08, after the Ex-mode-only version of this landed:
+  // "when I look at the pay view, my projected SPY dividends sit in the
+  // projected ex months, not the projected pay months" -- an occurred=
+  // true entry's .date is always its ex-date, so Pay mode showed that
+  // same ex-date right along with Ex mode, having had nowhere else to
+  // look for the real pay date). Returns null when the entry has no such
+  // field (an ordinary occurred=false entry has no exDate at all past
+  // its first occurrence; an occurred=true entry always has a payDate,
+  // confirmed or estimated, so this should only miss for a symbol with
+  // no Dividend Schedule imported at all), in which case the caller
+  // keeps using .date, same as before either lookup existed.
+  function scheduleDateFieldForProjectedEvent(symbol, eventDateStr, field) {
+    var schedule = state.imports.dividendSchedule[symbol];
+    if (!schedule || !schedule.upcoming) return null;
+    var iso = toIsoDateForInput(eventDateStr);
+    if (!iso) return null;
+    for (var i = 0; i < schedule.upcoming.length; i++) {
+      var entry = schedule.upcoming[i];
+      if (toIsoDateForInput(entry.date) === iso) return entry[field] || null;
+    }
+    return null;
+  }
 
   function isFileSelected(fileKey) {
     var selected = Object.keys(chartFilter.files);
@@ -3542,7 +4503,27 @@
       if (event.category === 'ignore' || event.category === 'unrecognized') return;
       if (!isFileSelected(recordFileKey(event))) return;
       var symbol = event.symbol || '(unknown)';
-      var ym = parseEventYearMonth(event.date);
+      // A PROJECTED event's own .date is the ex-date for an occurred=
+      // true entry or the pay-date target for an occurred=false one (see
+      // scheduleDateFieldForProjectedEvent's own comment) -- never both,
+      // so EITHER toggle mode needs its own lookup for whichever one
+      // .date isn't, not just Ex mode. An ACTUAL event is the mirror
+      // image: 'pay' mode always uses its real recorded date as-is, and
+      // 'ex' mode either moves a flagged spillover event (see
+      // transactions.js's flagPriorYearSpilloverDividends) to its real
+      // (prior-tax-year) ex-date, or looks up any other distribution's
+      // real ex-date via scheduleExDateForActualEvent -- falling back to
+      // the plain recorded date, same as 'pay' mode, when no Dividend
+      // Schedule match is found.
+      var effectiveDate = event.date;
+      if (event.brokerage === 'projected') {
+        var field = chartFilter.dateBasis === 'pay' ? 'payDate' : 'exDate';
+        effectiveDate = scheduleDateFieldForProjectedEvent(symbol, event.date, field) || event.date;
+      } else if (chartFilter.dateBasis !== 'pay') {
+        if (event.spilloverExcluded) effectiveDate = event.spilloverExDate;
+        else effectiveDate = scheduleExDateForActualEvent(symbol, event.date) || event.date;
+      }
+      var ym = parseEventYearMonth(effectiveDate);
       if (!ym || ym.year !== year) return;
       var bucket = event.brokerage === 'projected' ? months[ym.month].projected : months[ym.month].actual;
       addAmount(bucket, symbol, event.amount);
@@ -3671,6 +4652,36 @@
     return html;
   }
 
+  // A transaction correctly excluded as a prior-year spillover (see
+  // transactions.js's flagPriorYearSpilloverDividends) doesn't appear
+  // anywhere in THIS year's chart in 'ex' mode -- it buckets into the
+  // prior year and drops off entirely (buildMonthlyChartData's
+  // effectiveDate), same as it's excluded from the tax totals. That's
+  // correct, but silent -- so when any of what's excluded rests on an
+  // ESTIMATED (not confirmed) spillover date, this surfaces it as a
+  // count + dollar total rather than leaving its absence unexplained
+  // (the user, 2026-12-08: "include both the transaction count and the
+  // dividend amount"). 'pay' mode always uses the real pay date
+  // regardless of spilloverExcluded, so nothing is hidden there -- no
+  // note needed. Matches the chart's own file filter (not the legend's
+  // symbol filter, which only hides bars at draw time -- the underlying
+  // exclusion from the tax year happens regardless of which symbols are
+  // currently shown).
+  function buildMonthlyChartEstimatedSpilloverNoteHtml() {
+    if (chartFilter.dateBasis === 'pay') return '';
+    var count = 0, total = 0;
+    state.imports.incomeEvents.forEach(function (event) {
+      if (!event.spilloverExcluded || !event.spilloverExDateEstimated) return;
+      if (!isFileSelected(recordFileKey(event))) return;
+      count++;
+      total += event.amount;
+    });
+    if (count === 0) return '';
+    return '<p class="muted dividend-chart-estimated-spillover-note">' + count +
+      ' distribution' + (count === 1 ? '' : 's') + ' totaling ' + fmtMoney(total) +
+      ' excluded from this view as an estimated (not confirmed) prior-year spillover — see Transaction Detail.</p>';
+  }
+
   function buildMonthlyIncomeTaxSummaryHtml() {
     var actualEvents = state.imports.incomeEvents.filter(function (e) { return e.brokerage !== 'projected'; });
     var projectedEvents = state.imports.incomeEvents.filter(function (e) { return e.brokerage === 'projected'; });
@@ -3730,7 +4741,18 @@
       return;
     }
 
-    var html = '<div class="chart-filter-group"><span class="chart-filter-label">Files:</span>';
+    // "View by" -- ex/record date (default) pegs a distribution to the
+    // tax year it's actually taxable in (see buildMonthlyChartData's own
+    // comment on chartFilter.dateBasis); pay date shows the raw real-
+    // world cash timing instead, including a spillover distribution that
+    // the ex/record view would move to its real (prior) tax year.
+    var html = '<div class="chart-filter-group"><span class="chart-filter-label">View by:</span>' +
+      '<label class="chart-filter-item"><input type="radio" name="chart-date-basis" data-filter-type="date-basis" value="ex"' +
+      (chartFilter.dateBasis !== 'pay' ? ' checked' : '') + '> Ex/record date</label>' +
+      '<label class="chart-filter-item"><input type="radio" name="chart-date-basis" data-filter-type="date-basis" value="pay"' +
+      (chartFilter.dateBasis === 'pay' ? ' checked' : '') + '> Pay date</label></div>';
+
+    html += '<div class="chart-filter-group"><span class="chart-filter-label">Files:</span>';
     files.forEach(function (f) {
       html += '<label class="chart-filter-item"><input type="checkbox" data-filter-type="file" value="' + escapeHtml(f.key) + '"' +
         (chartFilter.files[f.key] ? ' checked' : '') + '> ' + escapeHtml(f.label) + '</label>';
@@ -3754,6 +4776,11 @@
     if (!container) return;
 
     container.addEventListener('change', function (e) {
+      if (e.target.getAttribute('data-filter-type') === 'date-basis') {
+        chartFilter.dateBasis = e.target.value;
+        renderMonthlyChart();
+        return;
+      }
       if (e.target.type !== 'checkbox') return;
       if (e.target.checked) chartFilter.files[e.target.value] = true; else delete chartFilter.files[e.target.value];
       renderMonthlyChart();
@@ -3795,15 +4822,21 @@
 
     if (!hasAnyData) {
       var filtersActive = Object.keys(chartFilter.files).length > 0;
+      // Still shown even with nothing else to chart -- this is exactly
+      // the case where an estimated spillover exclusion's absence is
+      // most confusing (every import this year turns out to be an
+      // estimated spillover, so the chart would otherwise look like
+      // nothing was ever imported at all).
       container.innerHTML = '<p class="empty-note">' +
         (filtersActive ? 'No dividend/interest data matches the current file filter.' : 'No dividend/interest imports applied yet.') +
-        '</p>';
+        '</p>' + buildMonthlyChartEstimatedSpilloverNoteHtml();
       summaryContainer.innerHTML = '';
       return;
     }
 
     var symbolOrder = symbolOrderFromMonths(months);
-    container.innerHTML = buildMonthlyChartSvg(months, symbolOrder) + buildMonthlyChartLegendHtml(symbolOrder);
+    container.innerHTML = buildMonthlyChartSvg(months, symbolOrder) + buildMonthlyChartLegendHtml(symbolOrder) +
+      buildMonthlyChartEstimatedSpilloverNoteHtml();
     summaryContainer.innerHTML = buildMonthlyIncomeTaxSummaryHtml();
   }
 
@@ -4114,7 +5147,7 @@
   // dividend-schedule imports are kept separate from brokerage ones, so
   // this box's own detection/parsing goes straight to that adapter module
   // instead of through this shared registry.
-  var ADAPTER_MODULES = [AdapterFidelity, AdapterSchwab, AdapterVanguard, AdapterDownloadHistory];
+  var ADAPTER_MODULES = [AdapterFidelity, AdapterSchwab, AdapterVanguard, AdapterDownloadHistory, AdapterEtradeGainLoss];
 
   function buildFormatRegistry() {
     var registry = [];
@@ -4430,6 +5463,21 @@
     });
   }
 
+  // Summing many small decimal share counts (every childLot's shares,
+  // below) can leave a float-noise residual either way -- a dust-sized
+  // one even once they've fully covered the sale (e.g.
+  // 3.637978807091713e-12, read as exactly covered instead of "...of
+  // 21348.183 shares not yet covered" -- the user, 2026-12-09: "a little
+  // ridiculous... treat this as zero"), or a long repeating-decimal tail
+  // on a genuinely uncovered remainder (0.0030000000006118 instead of
+  // 0.003). Rounding to 6 decimal places clears both -- comfortably below
+  // any real brokerage export's share precision (a few decimal places at
+  // most), so no genuine fractional share is lost. Shared by the Sales
+  // table's own uncovered-shares note, above.
+  function roundShares(n) {
+    return Math.round(n * 1e6) / 1e6;
+  }
+
   // A pending Vanguard sale (no cost basis in the export — see
   // adapter-vanguard.js) is treated as a valid transaction at $0 cost
   // basis, not excluded from the real totals, per the user (2026-12-03):
@@ -4486,7 +5534,7 @@
       });
     }
 
-    var remainingShares = Math.max(0, (shares || 0) - allocatedShares);
+    var remainingShares = roundShares(Math.max(0, (shares || 0) - allocatedShares));
     if (remainingShares > 0) {
       lots.push({
         symbol: item.symbol, dateAcquired: item.dateAcquired || '', dateSold: item.dateSold,
@@ -4498,6 +5546,21 @@
     }
 
     return lots;
+  }
+
+  // Every distinct term actually in effect across one pending item's
+  // lots, exactly as deriveLotsFromPendingItem computes them -- one
+  // shared helper so the Sales table's Term column and
+  // buildPendingCostBasisRow's own "Mixed" note can never drift from
+  // what the real totals use. More than one distinct value means the
+  // sale spans both short- and long-term holding periods (the user,
+  // 2026-12-08: "a 'Mixed' option for term").
+  function pendingItemTerms(item) {
+    var terms = [];
+    deriveLotsFromPendingItem(item).forEach(function (l) {
+      if (terms.indexOf(l.term) === -1) terms.push(l.term);
+    });
+    return terms;
   }
 
   // Validation errors for one pending item's lot detail — "quantity adds
@@ -4513,6 +5576,23 @@
     if (item.dateAcquired) {
       var topAcquired = Transactions.parseDateFlexible(item.dateAcquired);
       if (topAcquired && soldDate && topAcquired > soldDate) errors.push('Date acquired is after the sale date.');
+    }
+
+    // Unlike a real brokerage-reported saleLot (see saleLotTermConflict),
+    // there's no authoritative term here to defer to -- Vanguard never
+    // reported one, which is the entire reason this pending-item flow
+    // exists -- so any disagreement between an explicitly-chosen item.term
+    // and what the dates actually indicate is always worth flagging, not
+    // just once dates have been edited (the user, 2026-12-08: "the long-
+    // term/short-term selector didn't update according to my acquired
+    // date... highlight the conflict").
+    if (item.term) {
+      var computedTopTerm = Transactions.computeHoldingTerm(item.dateAcquired, item.dateSold);
+      if (computedTopTerm && computedTopTerm !== item.term) {
+        errors.push('Term is set to ' + (item.term === 'LT' ? 'Long-term' : 'Short-term') + ', but the acquired (' +
+          item.dateAcquired + ') and sold (' + item.dateSold + ') dates indicate ' +
+          (computedTopTerm === 'LT' ? 'long-term' : 'short-term') + ' -- update one or the other.');
+      }
     }
 
     var childLots = item.childLots || [];
@@ -4668,7 +5748,42 @@
             // ignore lastDate entirely and tag every occurred entry the
             // same way regardless of what had or hadn't been imported.
             var occurredTag = (d.occurred && !(lastDate && lastDate >= d.date)) ? ' <span class="muted">(already happened — not yet imported?)</span>' : '';
-            return '<li>' + escapeHtml(d.date) + ': ' + fmtMoney(d.amount) + (pct ? ' (' + pct + ')' : '') + occurredTag + '</li>';
+            // `date` is still the one date used for the real tax totals
+            // (see dividends.js's projectHoldings) -- the OTHER date
+            // (exDate for a projected entry, payDate for an occurred one)
+            // is shown alongside it only when it's actually known and
+            // differs, so a distribution near a tax-year boundary shows
+            // which date governs it without implying false precision for
+            // every ordinary entry where the two coincide (the user,
+            // 2026-12-08: "we only list Pay Date, which can be confusing
+            // ... trying to figure out why a dividend is being included").
+            // Either way, `date` itself is always labeled Ex or Pay (never
+            // shown bare) -- which one it is depends on `occurred`, same
+            // as fetch_dividend_schedule.py's own date field (see
+            // project_symbol's docstring there), and a bare date left the
+            // reader no way to tell which it was (the user, 2026-12-08:
+            // "for the records without an ex/pay label, it's not clear
+            // what the date is").
+            var otherDate = d.occurred ? d.payDate : d.exDate;
+            // A historical entry's pay date is only ever a real fact
+            // when an issuer/Nasdaq source confirmed THIS exact
+            // distribution -- otherwise it's a calendar-derived lag or
+            // the generic short-lag guess (see fetch_dividend_schedule.py's
+            // estimate_historical_pay_date), and showing it unqualified
+            // would present a guess as settled fact (the user,
+            // 2026-12-08: "ensure that dates/dividends that are
+            // estimated/extrapolated are flagged as noted as such in
+            // the UI"). Only occurred entries ever carry payDateEstimated
+            // -- a still-projected entry's date is the cadence's own
+            // projection already, not a claim about a real pay date.
+            var payIsEstimated = d.occurred && d.payDateEstimated;
+            var payEstimateNote = payIsEstimated
+              ? ' <span class="muted" title="No confirmed issuer/Nasdaq pay date was available for this distribution -- this date is a calendar-derived or generic-lag estimate, not a confirmed fact.">(estimated)</span>'
+              : '';
+            var dateLabel = (otherDate && otherDate !== d.date)
+              ? (d.occurred ? ('Ex ' + escapeHtml(d.date) + ' / Pay ' + (payIsEstimated ? '~' : '') + escapeHtml(otherDate) + payEstimateNote) : ('Ex ' + escapeHtml(otherDate) + ' / Pay ' + escapeHtml(d.date)))
+              : (d.occurred ? 'Ex ' : 'Pay ') + escapeHtml(d.date);
+            return '<li>' + dateLabel + ': ' + fmtMoney(d.amount) + (pct ? ' (' + pct + ')' : '') + occurredTag + '</li>';
           }).join('') + '</ul>'
       ) + nextYearNote;
       var actionHtml = removed
@@ -4784,48 +5899,69 @@
   }
 
   function applyImports() {
-    var flaggedDuplicates = computeSuspectedDuplicates();
-    // Re-derives state.imports.incomeEvents' 'projected' entries (synthetic
-    // dividend-schedule projections -- see dividends.js's projectHoldings)
-    // from the current holdings/schedule/start-date on every call, so a
-    // holding/start-date edit's own applyImports() (see its callers)
-    // always recomputes projections fresh too, not just on import.
-    var dividendProjection = projectDividendIncomeEvents();
-    var actualIncomeEvents = state.imports.incomeEvents.filter(function (e) { return e.brokerage !== 'projected'; });
-    state.imports.incomeEvents = actualIncomeEvents.concat(dividendProjection.incomeEvents);
-    var aggregation = Transactions.aggregateTransactions({
-      saleLots: effectiveSaleLots(),
-      incomeEvents: state.imports.incomeEvents,
-      symbolMap: state.symbolMap,
-      treasuryBuys: state.imports.treasuryBuys,
-      treasuryRedemptions: state.imports.treasuryRedemptions,
-      warnings: state.imports.adapterWarnings.concat(dividendProjection.warnings)
+    // See preserveScrollAcrossRerender's own comment -- every renderX()
+    // call below rebuilds its table's rows from scratch, which can shift
+    // the row the user was just looking at (the user, 2026-12-08: "after
+    // I enter the cost basis for a bond redemption, the viewport shifts
+    // quite drastically").
+    preserveScrollAcrossRerender(function () {
+      var flaggedDuplicates = computeSuspectedDuplicates();
+      // Re-derives state.imports.incomeEvents' 'projected' entries (synthetic
+      // dividend-schedule projections -- see dividends.js's projectHoldings)
+      // from the current holdings/schedule/start-date on every call, so a
+      // holding/start-date edit's own applyImports() (see its callers)
+      // always recomputes projections fresh too, not just on import.
+      var dividendProjection = projectDividendIncomeEvents();
+      var actualIncomeEvents = state.imports.incomeEvents.filter(function (e) { return e.brokerage !== 'projected'; });
+      state.imports.incomeEvents = actualIncomeEvents.concat(dividendProjection.incomeEvents);
+      // Tags (not removes) an actual January distribution that's really the
+      // PRIOR tax year's spillover income -- see transactions.js's own
+      // comment on flagPriorYearSpilloverDividends. Recomputed fresh every
+      // call, same as the projected entries just above, so a tax-year change
+      // or a newly-imported/updated Dividend Schedule always takes effect
+      // immediately.
+      Transactions.flagPriorYearSpilloverDividends(state.imports.incomeEvents, state.imports.dividendSchedule, TaxConfig.year);
+      var aggregation = Transactions.aggregateTransactions({
+        saleLots: effectiveSaleLots(),
+        incomeEvents: state.imports.incomeEvents,
+        symbolMap: state.symbolMap,
+        treasuryBuys: state.imports.treasuryBuys,
+        treasuryRedemptions: state.imports.treasuryRedemptions,
+        warnings: state.imports.adapterWarnings.concat(dividendProjection.warnings)
+      });
+      state.lastAggregation = aggregation;
+
+      setFieldValue('qualifiedDividends', aggregation.qualifiedDividends);
+      setFieldValue('nonQualifiedDividends', aggregation.nonQualifiedDividends);
+      setFieldValue('taxableInterest', aggregation.taxableInterest);
+      setFieldValue('capitalGainDistributions', aggregation.capitalGainDistributions);
+      setFieldValue('caTaxableOutOfStateMuniAndPAB', aggregation.caTaxableOutOfStateMuniAndPAB);
+      setFieldValue('shortTermCapitalGainLoss', aggregation.shortTermCapitalGainLoss);
+      setFieldValue('longTermCapitalGainLoss', aggregation.longTermCapitalGainLoss);
+
+      renderNeedsAttention(aggregation);
+      renderDividendScheduleTable();
+      renderDividendScheduleFilesList();
+      renderProjectedDividendIncomeTable();
+      renderDividendStartDateWarnings();
+      renderTransactionDetail();
+      renderDuplicateTradesPanel(flaggedDuplicates);
+      renderMonthlyChart();
+      renderCapitalGainsChart();
+      $('import-status').textContent = 'Applied imports: ' + aggregation.needsMapping.length +
+        ' symbol(s) need mapping, ' + aggregation.warnings.length + ' warning(s).' +
+        (flaggedDuplicates.length ? ' ' + flaggedDuplicates.length + ' possible duplicate trade(s) excluded — see Import Brokerage Exports above.' : '');
+      $('dividend-schedule-import-status').textContent = Object.keys(state.imports.dividendSchedule).length + ' symbol(s) in the imported schedule.';
+
+      // Every renderX() call above rebuilds its own money-input elements
+      // from scratch (buildMoneyInput etc.) with plain unformatted values --
+      // formatAllMoneyInputs() only ran once, at startup, right after the
+      // very first render. Without this, any table rebuilt by an edit (not
+      // just the initial page load) would show raw "1234.5" instead of
+      // "$1,234.50" until the next full page reload (the user, 2026-12-08).
+      formatAllMoneyInputs();
+      recompute();
     });
-    state.lastAggregation = aggregation;
-
-    setFieldValue('qualifiedDividends', aggregation.qualifiedDividends);
-    setFieldValue('nonQualifiedDividends', aggregation.nonQualifiedDividends);
-    setFieldValue('taxableInterest', aggregation.taxableInterest);
-    setFieldValue('capitalGainDistributions', aggregation.capitalGainDistributions);
-    setFieldValue('caTaxableOutOfStateMuniAndPAB', aggregation.caTaxableOutOfStateMuniAndPAB);
-    setFieldValue('shortTermCapitalGainLoss', aggregation.shortTermCapitalGainLoss);
-    setFieldValue('longTermCapitalGainLoss', aggregation.longTermCapitalGainLoss);
-
-    renderNeedsAttention(aggregation);
-    renderDividendScheduleTable();
-    renderDividendScheduleFilesList();
-    renderProjectedDividendIncomeTable();
-    renderDividendStartDateWarnings();
-    renderTransactionDetail();
-    renderDuplicateTradesPanel(flaggedDuplicates);
-    renderMonthlyChart();
-    renderCapitalGainsChart();
-    $('import-status').textContent = 'Applied imports: ' + aggregation.needsMapping.length +
-      ' symbol(s) need mapping, ' + aggregation.warnings.length + ' warning(s).' +
-      (flaggedDuplicates.length ? ' ' + flaggedDuplicates.length + ' possible duplicate trade(s) excluded — see Import Brokerage Exports above.' : '');
-    $('dividend-schedule-import-status').textContent = Object.keys(state.imports.dividendSchedule).length + ' symbol(s) in the imported schedule.';
-
-    recompute();
   }
 
   // ---------- collapsible sections ----------
@@ -5388,9 +6524,11 @@
 
     $('rentalNetDisplay').textContent = fmtMoney(computeNetRentalIncome());
     renderRentalFlow();
+    $('caEstimatedPaymentsSubtotalDisplay').value = fmtMoney(computeCaEstimatedPaymentsTotal());
+    $('stateIncomeTaxCombinedDisplay').value = fmtMoney(federalInput.itemizedDeductionInputs.stateIncomeTaxPaid);
 
     renderResults(federalInput, federalResult, caInput, caResult);
-    renderTaxFlow(federalResult, caResult);
+    renderTaxFlow(federalInput, federalResult, caInput, caResult);
     renderFederalWaterfall(federalResult, federalInput.filingStatus);
     renderCaWaterfall(caResult, caInput.filingStatus);
     renderRothPanel(federalInput, caInput);
@@ -5427,28 +6565,37 @@
     renderRulesApplied();
     renderSymbolMapTable();
     renderHoldingsTable();
-    renderNeedsAttention(state.lastAggregation);
-    renderDividendScheduleTable();
-    renderProjectedDividendIncomeTable();
-    renderDividendStartDateWarnings();
-    renderTransactionDetail();
     wireDuplicateTradesPanel();
-    renderDuplicateTradesPanel(computeSuspectedDuplicates());
     wireChartFilters();
     wireChartLegend();
     wireCapitalGainsChartFilters();
     wireCapitalGainsChartLegend();
-    renderMonthlyChart();
-    renderCapitalGainsChart();
     wireFileImports();
     wireDividendScheduleFileImports();
     wireButtons();
     wireSideNav();
     wireFloatingTaxSummary();
     wireGlobalRecompute();
+    wireScrollAnchorTracking();
     wireMoneyInputFormatting();
-    formatAllMoneyInputs();
-    recompute();
+    // Runs the exact same projected-dividend merge + aggregation +
+    // render pipeline a later edit would trigger -- a fresh load used to
+    // skip straight to rendering each table from whatever
+    // state.imports.incomeEvents/lastAggregation a prior session had
+    // last SAVED, rather than recomputing it fresh now. A session with
+    // an imported Dividend Schedule but no edit since the last save
+    // showed no projected dividends at all -- not on the chart, not in
+    // Needs Attention, not in the tax total fields -- until some
+    // unrelated edit happened to trigger applyImports() (the user,
+    // 2026-12-08: a fresh load's chart was missing the projected bars
+    // entirely). This supersedes the individual renderNeedsAttention/
+    // renderDividendScheduleTable/renderProjectedDividendIncomeTable/
+    // renderDividendStartDateWarnings/renderTransactionDetail/
+    // renderDuplicateTradesPanel/renderMonthlyChart/renderCapitalGainsChart/
+    // formatAllMoneyInputs/recompute calls this used to make directly --
+    // applyImports() already makes every one of them itself, from a
+    // freshly computed aggregation instead of a stale persisted one.
+    applyImports();
   }
 
   init();

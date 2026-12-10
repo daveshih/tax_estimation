@@ -106,6 +106,36 @@
   // Standard deduction $16,100 - wages $5,000 = $11,100 of unused deduction.
   Assert.assertClose(lowIncomeHeadroom.deductionBuffer, 11100, 'Headroom: unused standard deduction shows up as buffer');
 
+  // --- computeConversionRoomInCurrentBrackets: sanity checks ---
+
+  // At $0 conversion, room in the current federal bracket should equal
+  // the $0-conversion headroom's room to the next bracket -- there's
+  // nothing yet converted to have used any of it up.
+  var roomAtZero = RothConversion.computeConversionRoomInCurrentBrackets(federalInputZero, caInputZero);
+  Assert.assertClose(roomAtZero.roomInFederalBracket, headroom.roomToNextOrdinaryBracket, 'Room in current brackets @ $0 conversion: federal matches the $0-conversion headroom');
+  Assert.assertEqual(roomAtZero.roomInCaBracket >= 0, true, 'Room in current brackets: CA room is non-negative');
+  Assert.assertEqual(roomAtZero.roomInLtcgBracket >= 0, true, 'Room in current brackets: LTCG room is non-negative');
+
+  // A real conversion should use up exactly that much of the federal
+  // room that existed beforehand (the conversion itself is ordinary
+  // income, so it eats into roomInFederalBracket dollar-for-dollar,
+  // unless it also crosses a bracket ceiling along the way -- not the
+  // case for this fixture's $41,000).
+  var roomAfterConversion = RothConversion.computeConversionRoomInCurrentBrackets(federalInputWithConversion, caInputWithConversion);
+  Assert.assertClose(
+    roomAtZero.roomInFederalBracket - roomAfterConversion.roomInFederalBracket, 41000,
+    'Room in current brackets @ $41,000 conversion: federal room shrank by exactly the conversion amount'
+  );
+  Assert.assertEqual(roomAfterConversion.roomInFederalBracket >= 0, true, 'Room in current brackets after conversion: federal room is non-negative');
+  Assert.assertEqual(roomAfterConversion.roomInCaBracket >= 0, true, 'Room in current brackets after conversion: CA room is non-negative');
+  Assert.assertEqual(roomAfterConversion.roomInLtcgBracket >= 0, true, 'Room in current brackets after conversion: LTCG room is non-negative');
+
+  // A conversion large enough to reach the top bracket should report
+  // Infinity, not a finite (and wrong) "room."
+  var topBracketInput = Object.assign({}, federalInputZero, { rothConversionAmount: 10000000 });
+  var topBracketRoom = RothConversion.computeConversionRoomInCurrentBrackets(topBracketInput, caInputZero);
+  Assert.assertEqual(topBracketRoom.roomInFederalBracket, Infinity, 'Room in current brackets: Infinity once already in the top federal bracket');
+
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = Assert.results;
   }
